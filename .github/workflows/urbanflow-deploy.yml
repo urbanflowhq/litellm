@@ -1,0 +1,198 @@
+name: urbanflow deploy
+
+# urbanflow's own deployment of this fork: LiteLLM on Azure nonprod behind clerk-gate (urbanflow/README.md). A pull
+# request runs the checks only. The deploy identity trusts this repo's nonprod environment, which only main may use,
+# so the preview of a change is a manual run on main with the preview box ticked.
+
+on:
+  pull_request:
+    paths:
+      - urbanflow/**
+      - .github/workflows/urbanflow-deploy.yml
+  push:
+    branches: [main]
+    paths:
+      - urbanflow/**
+      - .github/workflows/urbanflow-deploy.yml
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Preview only (pulumi preview --diff); pushes the gate image and changes no resource
+        type: boolean
+        default: false
+
+concurrency:
+  group: urbanflow-deploy-${{ github.event_name == 'pull_request' && github.ref || 'nonprod' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  STACK: nonprod
+  PULUMI_BACKEND_URL: azblob://state-litellm-nonprod?storage_account=ufiacstate
+  SECRETS_PROVIDER: azurekeyvault://uf-iac-state.vault.azure.net/keys/pulumi-state-litellm-nonprod
+  # The stack's secrets provider is the hub's Key Vault key; reach it through the azure/login session.
+  AZURE_KEYVAULT_AUTH_VIA_CLI: "true"
+  # uf-litellm-nonprod-deploy, which trusts only this repo's nonprod environment. An ID, not a secret. REPLACE-ME with
+  # the clientId in the hub's deployIdentities output once vending has applied.
+  # Not named AZURE_CLIENT_ID: with that set, the state backend's DefaultAzureCredential asks the runner's IMDS for
+  # it as a managed identity and stops before the azure/login session.
+  DEPLOY_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+  DEPLOY_TENANT_ID: 903986ee-4650-4045-b737-0e2cc71ecc96
+  DEPLOY_SUBSCRIPTION_ID: ac3f1bda-582b-44ff-b4a6-bb87bf04bbb1
+  REPOSITORY: clerk-gate
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            urbanflow/clerk-gate/package-lock.json
+            urbanflow/infra/package-lock.json
+      - name: gate
+        working-directory: urbanflow/clerk-gate
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+      - name: infra
+        working-directory: urbanflow/infra
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+      # The gate in front of the LiteLLM image the program deploys, with Postgres and a stand-in for Clerk.
+      - name: end to end in compose
+        run: urbanflow/clerk-gate/e2e/run.sh
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: check
+    runs-on: ubuntu-latest
+    environment: nonprod
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: require the deploy identity
+        run: |
+          if [[ "$DEPLOY_CLIENT_ID" =~ ^[0-]+$ ]]; then
+            echo "::error::DEPLOY_CLIENT_ID in this workflow is still the placeholder; see urbanflow/README.md"
+            exit 1
+          fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: urbanflow/infra/package-lock.json
+      - run: npm ci
+        working-directory: urbanflow/infra
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ env.DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ env.DEPLOY_TENANT_ID }}
+          subscription-id: ${{ env.DEPLOY_SUBSCRIPTION_ID }}
+      - uses: pulumi/actions@96c7761824268174e0d2a4e8c7d75671eebd24a7 # v7.1.0
+        with:
+          pulumi-version: 3.279.0
+      # Only the deploy identity can reach the state container and the Key Vault key, so the stack is created here.
+      # `pulumi stack init` writes the secretsprovider and encryptedkey lines into the stack file; the run stops so
+      # that file is committed before any resource holds a secret encrypted with it.
+      - name: create the stack on the first run
+        id: stack
+        working-directory: urbanflow/infra
+        run: |
+          if grep -q '^encryptedkey:' "Pulumi.$STACK.yaml"; then exit 0; fi
+          pulumi stack init "$STACK" --secrets-provider "$SECRETS_PROVIDER" --non-interactive
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "::error::the stack now exists; commit the Pulumi.$STACK.yaml from this run's artifact, then run again"
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        if: steps.stack.outputs.created == 'true'
+        with:
+          name: stack-file
+          path: urbanflow/infra/Pulumi.${{ env.STACK }}.yaml
+      - if: steps.stack.outputs.created == 'true'
+        run: exit 1
+      # The gate image for this commit. One linux/amd64 manifest, no attestations, labelled with the commit. The
+      # registry is the one the stack has created: with none yet, this run creates it and everything but the app.
+      - name: build and push the gate image
+        id: image
+        working-directory: urbanflow/infra
+        run: |
+          outputs=$(pulumi stack output --stack "$STACK" --json)
+          server=$(jq -r '.registryLoginServer // ""' <<< "$outputs")
+          if [ -z "$server" ]; then
+            if [ "$(jq -r '.appUrl // ""' <<< "$outputs")" != "" ]; then
+              echo "::error::the stack has an app but no registry output; refusing to run without the app"
+              exit 1
+            fi
+            echo "::notice::no registry yet: this run sets up everything but the app; the next deploys the app"
+            echo "registry-only=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          az acr login --name "${server%%.*}"
+          docker buildx build \
+            --platform linux/amd64 --provenance=false --sbom=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$server/$REPOSITORY:${GITHUB_SHA::12}" \
+            --metadata-file "$RUNNER_TEMP/image.json" --push ../clerk-gate
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest in the build metadata"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "registry-only=false" >> "$GITHUB_OUTPUT"
+          echo "gate image: \`$REPOSITORY@$digest\` from \`${GITHUB_SHA::12}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: preview
+        if: inputs.preview
+        working-directory: urbanflow/infra
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REGISTRY_ONLY: ${{ steps.image.outputs.registry-only }}
+        run: pulumi preview --stack "$STACK" --diff --non-interactive --config "litellm:registryOnly=$REGISTRY_ONLY"
+      - name: up
+        if: ${{ !inputs.preview }}
+        id: up
+        working-directory: urbanflow/infra
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REGISTRY_ONLY: ${{ steps.image.outputs.registry-only }}
+        run: |
+          pulumi up --stack "$STACK" --yes --non-interactive --config "litellm:registryOnly=$REGISTRY_ONLY"
+          url=$(pulumi stack output --stack "$STACK" --json | jq -r '.appUrl // ""')
+          echo "app-url=$url" >> "$GITHUB_OUTPUT"
+          echo "app: $url" >> "$GITHUB_STEP_SUMMARY"
+      # From outside, with no token: the gate is up, inference needs a token and says where to get one, and no
+      # management route exists.
+      - name: the public surface is the gate's
+        if: steps.up.outputs.app-url != ''
+        env:
+          APP_URL: ${{ steps.up.outputs.app-url }}
+        run: |
+          expect() {
+            local got
+            got=$(curl -s -o /dev/null -w '%{http_code}' --retry 12 --retry-delay 10 --retry-all-errors --max-time 240 "${@:3}" "$APP_URL$2")
+            if [ "$got" != "$1" ]; then echo "::error::$2 answered $got, not $1"; exit 1; fi
+            echo "$2 -> $got"
+          }
+          expect 200 /healthz
+          expect 200 /.well-known/oauth-protected-resource
+          expect 401 /v1/models
+          curl -s -D - -o /dev/null "$APP_URL/v1/models" | grep -qi '^www-authenticate: Bearer resource_metadata=' \
+            || { echo "::error::the 401 names no resource metadata"; exit 1; }
+          expect 404 /key/generate -X POST
+          expect 404 /ui/
+          expect 404 /health/readiness

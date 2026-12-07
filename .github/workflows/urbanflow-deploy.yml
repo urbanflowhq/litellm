@@ -144,11 +144,12 @@ jobs:
             exit 0
           fi
           az acr login --name "${server%%.*}"
-          docker buildx build \
+          (cd "$GITHUB_WORKSPACE" && docker buildx build \
+            --file urbanflow/clerk-gate/Dockerfile \
             --platform linux/amd64 --provenance=false --sbom=false \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$server/$REPOSITORY:${GITHUB_SHA::12}" \
-            --metadata-file "$RUNNER_TEMP/image.json" --push ../clerk-gate
+            --metadata-file "$RUNNER_TEMP/image.json" --push urbanflow/clerk-gate)
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest in the build metadata"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,131 @@
+/** The budget row every end user without one of their own is held to. LiteLLM's config names it by ID. */
+export type EndUserBudget = { id: string; maxBudgetUsd: number; duration: string; rpm: number };
+
+/** The ceiling on the gate's own key, which all end users' spend counts against together. */
+export type GateKeyLimits = { maxBudgetUsd: number; duration: string; models: readonly string[] };
+
+export type GateConfig = {
+  /** The Clerk instance's Frontend API URL, without a trailing slash. Tokens must carry it as `iss`. */
+  issuer: string;
+  /** The URL clients call, exactly as they send it as the RFC 8707 `resource`. Tokens must carry it in `aud`. */
+  resourceUrl: string;
+  /** LiteLLM's origin on the replica's loopback interface. */
+  upstream: string;
+  upstreamKey: string;
+  port: number;
+  maxBodyBytes: number;
+  maxOutputTokens: number;
+  maxInFlightPerUser: number;
+};
+
+export type BootstrapConfig = {
+  upstream: string;
+  upstreamKey: string;
+  masterKey: string;
+  budget: EndUserBudget;
+  gateKey: GateKeyLimits;
+  intervalMs: number;
+};
+
+type Env = Record<string, string | undefined>;
+
+const DEFAULTS: Env = {
+  PORT: "8080",
+  MAX_BODY_BYTES: String(2 * 1024 * 1024),
+  MAX_OUTPUT_TOKENS: "8192",
+  MAX_IN_FLIGHT_PER_USER: "4",
+  RECONCILE_INTERVAL_SECONDS: "300",
+};
+
+function reader(env: Env) {
+  const text = (name: string): string => {
+    const value = env[name] || DEFAULTS[name];
+    if (value === undefined) throw new Error(`${name} is not set`);
+    return value;
+  };
+  const number = (name: string, integer: boolean): number => {
+    const value = Number(text(name));
+    if (!Number.isFinite(value) || value <= 0 || (integer && !Number.isInteger(value)))
+      throw new Error(`${name} must be a positive ${integer ? "integer" : "number"}, not ${env[name]}`);
+    return value;
+  };
+  const list = (name: string): string[] => {
+    const items = text(name)
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== "");
+    if (items.length === 0) throw new Error(`${name} names nothing`);
+    return items;
+  };
+  const origin = (name: string): string => {
+    const value = text(name);
+    if (!URL.canParse(value) || new URL(value).origin !== value)
+      throw new Error(`${name} holds ${JSON.stringify(value)}, which is not a bare origin`);
+    return value;
+  };
+  return {
+    text,
+    integer: (name: string) => number(name, true),
+    amount: (name: string) => number(name, false),
+    list,
+    origin,
+  };
+}
+
+function parseGate(env: Env): GateConfig {
+  const read = reader(env);
+  // The gate faces the internet. The master key belongs to the bootstrap container alone.
+  if (env.LITELLM_MASTER_KEY !== undefined) throw new Error("LITELLM_MASTER_KEY must not reach the gate");
+  const issuer = read.origin("CLERK_ISSUER");
+  // The key set is fetched from the issuer, so a plain-HTTP issuer lets anyone on the path sign tokens. The opt-out
+  // exists for the compose stack and the tests, where the issuer is a container on a private network.
+  if (!issuer.startsWith("https://") && env.CLERK_GATE_ALLOW_HTTP_ISSUER !== "true")
+    throw new Error("CLERK_ISSUER must be an https URL");
+  const resourceUrl = read.text("RESOURCE_URL");
+  const resource = URL.canParse(resourceUrl) ? new URL(resourceUrl) : undefined;
+  if (resource?.protocol !== "https:" || resource.search !== "" || resource.hash !== "" || resourceUrl.endsWith("/"))
+    throw new Error(`RESOURCE_URL holds ${JSON.stringify(resourceUrl)}, not an https URL with no trailing slash`);
+  const port = read.integer("PORT");
+  if (port > 65535) throw new Error(`PORT holds ${port}, not a port`);
+  return {
+    issuer,
+    resourceUrl,
+    upstream: read.origin("LITELLM_URL"),
+    upstreamKey: read.text("LITELLM_KEY"),
+    port,
+    maxBodyBytes: read.integer("MAX_BODY_BYTES"),
+    maxOutputTokens: read.integer("MAX_OUTPUT_TOKENS"),
+    maxInFlightPerUser: read.integer("MAX_IN_FLIGHT_PER_USER"),
+  };
+}
+
+function parseBootstrap(env: Env): BootstrapConfig {
+  const read = reader(env);
+  return {
+    upstream: read.origin("LITELLM_URL"),
+    upstreamKey: read.text("LITELLM_KEY"),
+    masterKey: read.text("LITELLM_MASTER_KEY"),
+    budget: {
+      id: read.text("END_USER_BUDGET_ID"),
+      maxBudgetUsd: read.amount("END_USER_BUDGET_USD"),
+      duration: read.text("END_USER_BUDGET_DURATION"),
+      rpm: read.integer("END_USER_RPM"),
+    },
+    gateKey: {
+      maxBudgetUsd: read.amount("GATE_KEY_BUDGET_USD"),
+      duration: read.text("GATE_KEY_BUDGET_DURATION"),
+      models: read.list("GATE_KEY_MODELS"),
+    },
+    intervalMs: read.integer("RECONCILE_INTERVAL_SECONDS") * 1000,
+  };
+}
+
+const PARSERS = { gate: parseGate, bootstrap: parseBootstrap };
+export type Role = keyof typeof PARSERS;
+export const isRole = (value: string | undefined): value is Role =>
+  value !== undefined && Object.hasOwn(PARSERS, value);
+
+/** Everything the container running `role` needs from its environment. Throws on the first bad variable. */
+export function parseConfig<R extends Role>(role: R, env: Env): ReturnType<(typeof PARSERS)[R]> {
+  return PARSERS[role](env) as ReturnType<(typeof PARSERS)[R]>;
+}

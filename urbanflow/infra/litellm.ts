@@ -1,0 +1,303 @@
+import * as azure from "@pulumi/azure-native";
+import * as pulumi from "@pulumi/pulumi";
+import * as random from "@pulumi/random";
+import type { EndUserBudget, GateKeyLimits } from "../clerk-gate/src/config.ts";
+import { LITELLM_IMAGE } from "./image.ts";
+import { litellmConfig, modelNames } from "./litellm-config.ts";
+import { FOUNDRY_MODELS, type KeyedProvider } from "./models.ts";
+
+const APP = "litellm";
+const LOCATION = "southeastasia";
+// Offers every model in FOUNDRY_MODELS as GlobalStandard, which southeastasia does not (checked 2026-12-08).
+const FOUNDRY_LOCATION = "eastus2";
+const GATE_REPOSITORY = "clerk-gate";
+export const GATE_PORT = 8080;
+export const LITELLM_PORT = 4000;
+const CONFIG_DIR = "/etc/litellm";
+const DATABASE = "litellm";
+const DATABASE_ADMIN = "litellm";
+
+export type LitellmConfig = {
+  env: string;
+  resourceGroupName: string;
+  owner: string;
+  costCenter: string;
+  // From the hub's vending outputs. The hub creates both identities and grants their roles; this program attaches them.
+  pullIdentityId: string;
+  appIdentityId: string;
+  appIdentityClientId: string;
+  /** The Clerk instance's Frontend API URL. */
+  clerkIssuer: string;
+  /** The URL clients call and name as the token's resource, byte for byte. */
+  resourceUrl: string;
+  endUserBudget: EndUserBudget;
+  /** The ceiling on the gate's key. Its models are the configured ones. */
+  gateKey: Omit<GateKeyLimits, "models">;
+  // The custom domain, once DNS has its CNAME and asuid TXT records; bound once its managed certificate exists.
+  customDomain?: { host: string; bound: boolean } | undefined;
+  /** Providers whose key is set, each with the key. */
+  keyedProviders: readonly (KeyedProvider & { key: pulumi.Input<string> })[];
+  minReplicas: number;
+};
+
+export const names = (env: string) => {
+  const base = `uf-${APP}-${env}`;
+  return {
+    base,
+    registry: base.replaceAll("-", ""),
+    environment: `${base}-env`,
+    logs: `${base}-logs`,
+    app: `${base}-api`,
+    database: `${base}-pg`,
+    foundry: `${base}-ai`,
+  };
+};
+
+// Letters and digits only: one of these is embedded in a connection URL, and the others are sent as bearer tokens.
+const secret = (name: string, opts?: pulumi.CustomResourceOptions) =>
+  new random.RandomPassword(name, { length: 48, special: false }, opts).result;
+
+export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined) {
+  const n = names(cfg.env);
+  const tags = { app: APP, env: cfg.env, owner: cfg.owner, "cost-center": cfg.costCenter, "managed-by": APP };
+  const common = { resourceGroupName: cfg.resourceGroupName, location: LOCATION, tags };
+
+  const logs = new azure.operationalinsights.Workspace("logs", {
+    ...common,
+    workspaceName: n.logs,
+    sku: { name: "PerGB2018" },
+    retentionInDays: 30,
+  });
+  const logsKey = azure.operationalinsights.getSharedKeysOutput({
+    resourceGroupName: cfg.resourceGroupName,
+    workspaceName: logs.name,
+  }).primarySharedKey;
+
+  const registry = new azure.containerregistry.Registry("registry", {
+    ...common,
+    registryName: n.registry,
+    sku: { name: "Basic" },
+    adminUserEnabled: false,
+  });
+
+  const environment = new azure.app.ManagedEnvironment("env", {
+    ...common,
+    environmentName: n.environment,
+    workloadProfiles: [{ name: "Consumption", workloadProfileType: "Consumption" }],
+    appLogsConfiguration: {
+      destination: "log-analytics",
+      logAnalyticsConfiguration: { customerId: logs.customerId, sharedKey: pulumi.secret(logsKey) },
+    },
+  });
+
+  const databasePassword = secret("database-password");
+  const database = new azure.dbforpostgresql.Server("database", {
+    ...common,
+    serverName: n.database,
+    version: "16",
+    sku: { name: "Standard_B1ms", tier: "Burstable" },
+    storage: { storageSizeGB: 32 },
+    backup: { backupRetentionDays: 7, geoRedundantBackup: "Disabled" },
+    highAvailability: { mode: "Disabled" },
+    administratorLogin: DATABASE_ADMIN,
+    administratorLoginPassword: databasePassword,
+    authConfig: { passwordAuth: "Enabled", activeDirectoryAuth: "Disabled" },
+    network: { publicNetworkAccess: "Enabled" },
+  });
+  const databaseArgs = { resourceGroupName: cfg.resourceGroupName, serverName: database.name };
+  const litellmDatabase = new azure.dbforpostgresql.Database("litellm", { ...databaseArgs, databaseName: DATABASE });
+  // The 0.0.0.0 rule is Azure's "allow Azure services": the consumption environment has no fixed outbound address.
+  const firewall = new azure.dbforpostgresql.FirewallRule("azure-services", {
+    ...databaseArgs,
+    firewallRuleName: "AllowAllAzureServices",
+    startIpAddress: "0.0.0.0",
+    endIpAddress: "0.0.0.0",
+  });
+  const databaseUrl = pulumi.interpolate`postgresql://${DATABASE_ADMIN}:${databasePassword}@${database.fullyQualifiedDomainName}:5432/${DATABASE}?sslmode=require`;
+
+  const foundry = new azure.cognitiveservices.Account("foundry", {
+    ...common,
+    location: FOUNDRY_LOCATION,
+    accountName: n.foundry,
+    kind: "AIServices",
+    sku: { name: "S0" },
+    properties: { customSubDomainName: n.foundry, disableLocalAuth: true, publicNetworkAccess: "Enabled" },
+  });
+  // Azure refuses concurrent deployment writes on one account, so each waits for the one before it.
+  const deployments: azure.cognitiveservices.Deployment[] = [];
+  for (const model of FOUNDRY_MODELS) {
+    deployments.push(
+      new azure.cognitiveservices.Deployment(
+        `model-${model.name}`,
+        {
+          resourceGroupName: cfg.resourceGroupName,
+          accountName: foundry.name,
+          deploymentName: model.name,
+          sku: { name: "GlobalStandard", capacity: model.capacity },
+          properties: { model: model.model, versionUpgradeOption: "NoAutoUpgrade" },
+        },
+        { dependsOn: deployments.slice(-1) },
+      ),
+    );
+  }
+
+  // The app's default host name, known before the app exists, for the hub's CNAME record.
+  const appFqdn = pulumi.interpolate`${n.app}.${environment.defaultDomain}`;
+  const base = { registry, environment, database, foundry, appFqdn };
+  if (gateDigest === undefined) return { ...base, app: undefined, certificate: undefined };
+
+  const masterKey = pulumi.interpolate`sk-${secret("master-key")}`;
+  // Protected: LiteLLM encrypts stored credentials with the salt key, and a new one makes them unreadable.
+  const saltKey = pulumi.interpolate`sk-${secret("salt-key", { protect: true })}`;
+  const gateKey = pulumi.interpolate`sk-${secret("gate-key")}`;
+  const config = litellmConfig({
+    foundry: { account: n.foundry, models: FOUNDRY_MODELS },
+    keyedProviders: cfg.keyedProviders,
+    budget: cfg.endUserBudget,
+  });
+  const litellmUrl = `http://localhost:${LITELLM_PORT}`;
+
+  const domain = cfg.customDomain;
+  // A managed certificate needs the host name on the app first, and binding needs the certificate: one run adds the
+  // host unbound, and a later run with customDomain.bound binds it.
+  const certificate =
+    domain === undefined
+      ? undefined
+      : (app: azure.app.ContainerApp | undefined) =>
+          new azure.app.ManagedCertificate(
+            "domain",
+            {
+              ...common,
+              environmentName: environment.name,
+              managedCertificateName: domain.host.replaceAll(".", "-"),
+              properties: { subjectName: domain.host, domainControlValidation: "CNAME" },
+            },
+            app === undefined ? {} : { dependsOn: [app] },
+          );
+  const boundCert = domain?.bound && certificate ? certificate(undefined) : undefined;
+
+  const gateImage = pulumi.interpolate`${registry.loginServer}/${GATE_REPOSITORY}@${gateDigest}`;
+  const app = new azure.app.ContainerApp(
+    "api",
+    {
+      ...common,
+      containerAppName: n.app,
+      environmentId: environment.id,
+      workloadProfileName: "Consumption",
+      identity: { type: "UserAssigned", userAssignedIdentities: [cfg.pullIdentityId, cfg.appIdentityId] },
+      configuration: {
+        activeRevisionsMode: "Single",
+        // The gate's port is the only one published. LiteLLM is reached over the replica's loopback interface.
+        ingress: {
+          external: true,
+          allowInsecure: false,
+          targetPort: GATE_PORT,
+          transport: "auto",
+          ...(domain === undefined
+            ? {}
+            : {
+                customDomains: [
+                  boundCert
+                    ? { name: domain.host, bindingType: "SniEnabled", certificateId: boundCert.id }
+                    : { name: domain.host, bindingType: "Disabled" },
+                ],
+              }),
+        },
+        registries: [{ server: registry.loginServer, identity: cfg.pullIdentityId }],
+        secrets: [
+          { name: "litellm-master-key", value: masterKey },
+          { name: "litellm-salt-key", value: saltKey },
+          { name: "gate-key", value: gateKey },
+          { name: "database-url", value: databaseUrl },
+          // Not a secret: Container Apps mounts files from secrets only.
+          { name: "litellm-config", value: JSON.stringify(config, null, 2) },
+          ...cfg.keyedProviders.map((provider) => ({ name: provider.secret, value: pulumi.secret(provider.key) })),
+        ],
+      },
+      template: {
+        volumes: [
+          { name: "config", storageType: "Secret", secrets: [{ secretRef: "litellm-config", path: "config.yaml" }] },
+        ],
+        containers: [
+          {
+            name: "gate",
+            image: gateImage,
+            resources: { cpu: 0.25, memory: "0.5Gi" },
+            env: [
+              { name: "PORT", value: String(GATE_PORT) },
+              { name: "CLERK_ISSUER", value: cfg.clerkIssuer },
+              { name: "RESOURCE_URL", value: cfg.resourceUrl },
+              { name: "LITELLM_URL", value: litellmUrl },
+              { name: "LITELLM_KEY", secretRef: "gate-key" },
+            ],
+            // The gate reports ready once LiteLLM answers the gate's key, which the bootstrap container creates.
+            probes: [
+              {
+                type: "Startup",
+                httpGet: { path: "/healthz", port: GATE_PORT },
+                periodSeconds: 5,
+                failureThreshold: 60,
+              },
+              { type: "Readiness", httpGet: { path: "/healthz", port: GATE_PORT }, periodSeconds: 10 },
+              { type: "Liveness", tcpSocket: { port: GATE_PORT }, periodSeconds: 30 },
+            ],
+          },
+          {
+            // The only container with the master key. It exposes no port, and converges the end-user budget and the
+            // gate's key on start and every few minutes, as LiteLLM's config file can declare neither.
+            name: "bootstrap",
+            image: gateImage,
+            command: ["node", "dist/main.js", "bootstrap"],
+            resources: { cpu: 0.25, memory: "0.5Gi" },
+            env: [
+              { name: "LITELLM_URL", value: litellmUrl },
+              { name: "LITELLM_KEY", secretRef: "gate-key" },
+              { name: "LITELLM_MASTER_KEY", secretRef: "litellm-master-key" },
+              { name: "END_USER_BUDGET_ID", value: cfg.endUserBudget.id },
+              { name: "END_USER_BUDGET_USD", value: String(cfg.endUserBudget.maxBudgetUsd) },
+              { name: "END_USER_BUDGET_DURATION", value: cfg.endUserBudget.duration },
+              { name: "END_USER_RPM", value: String(cfg.endUserBudget.rpm) },
+              { name: "GATE_KEY_BUDGET_USD", value: String(cfg.gateKey.maxBudgetUsd) },
+              { name: "GATE_KEY_BUDGET_DURATION", value: cfg.gateKey.duration },
+              { name: "GATE_KEY_MODELS", value: modelNames(config).join(",") },
+            ],
+          },
+          {
+            name: "litellm",
+            image: LITELLM_IMAGE,
+            args: ["--config", `${CONFIG_DIR}/config.yaml`],
+            resources: { cpu: 1, memory: "2Gi" },
+            volumeMounts: [{ volumeName: "config", mountPath: CONFIG_DIR }],
+            env: [
+              { name: "LITELLM_MASTER_KEY", secretRef: "litellm-master-key" },
+              { name: "LITELLM_SALT_KEY", secretRef: "litellm-salt-key" },
+              { name: "DATABASE_URL", secretRef: "database-url" },
+              // Selects the hub's app identity for Foundry calls: the replica carries the pull identity too.
+              { name: "AZURE_CLIENT_ID", value: cfg.appIdentityClientId },
+              { name: "NO_DOCS", value: "True" },
+              { name: "DISABLE_ADMIN_UI", value: "True" },
+              ...cfg.keyedProviders.map((provider) => ({ name: provider.env, secretRef: provider.secret })),
+            ],
+            probes: [
+              {
+                type: "Startup",
+                httpGet: { path: "/health/liveliness", port: LITELLM_PORT },
+                periodSeconds: 5,
+                failureThreshold: 60,
+              },
+              { type: "Readiness", httpGet: { path: "/health/readiness", port: LITELLM_PORT }, periodSeconds: 10 },
+              { type: "Liveness", httpGet: { path: "/health/liveliness", port: LITELLM_PORT }, periodSeconds: 30 },
+            ],
+          },
+        ],
+        // One replica at most: LiteLLM counts rate limits in memory, so a second replica would double each user's.
+        scale: { minReplicas: cfg.minReplicas, maxReplicas: 1 },
+      },
+    },
+    { dependsOn: [litellmDatabase, firewall, ...deployments] },
+  );
+
+  const addedCert = certificate && !domain?.bound ? certificate(app) : undefined;
+
+  return { ...base, app, certificate: boundCert ?? addedCert };
+}

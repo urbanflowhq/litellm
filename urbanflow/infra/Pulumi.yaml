@@ -1,0 +1,9 @@
+name: litellm
+description: LiteLLM on Container Apps behind clerk-gate, with Postgres and Azure AI Foundry, in the resource group the hub vends.
+runtime:
+  name: nodejs
+  options:
+    packagemanager: npm
+    # Off because Node 24 strips the types from index.ts itself; Pulumi's ts-node path is not used.
+    typescript: false
+main: index.ts

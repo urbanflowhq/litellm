@@ -10,7 +10,6 @@ const RESOURCE = "https://litellm.urbanflow.example";
 const CLIENT = "c6sXVEcUFjdsJ2am";
 const SUB = "user_2abcDEF";
 const GATE_KEY = "gate-key-for-tests";
-const MAX_OUTPUT_TOKENS = 1000;
 const METADATA_URL = `${RESOURCE}/.well-known/oauth-protected-resource`;
 
 type Seen = { method: string; url: string; headers: IncomingHttpHeaders; body: string };
@@ -55,7 +54,6 @@ const env = (overrides: Record<string, string> = {}) => ({
   RESOURCE_URL: RESOURCE,
   LITELLM_URL: upstream,
   LITELLM_KEY: GATE_KEY,
-  MAX_OUTPUT_TOKENS: String(MAX_OUTPUT_TOKENS),
   MAX_IN_FLIGHT_PER_USER: "2",
   MAX_BODY_BYTES: "4096",
   ...overrides,
@@ -426,21 +424,24 @@ describe("the body LiteLLM gets", () => {
     ["/v1/chat/completions", "max_completion_tokens", CHAT],
     ["/v1/responses", "max_output_tokens", { model: "m", input: "hi" }],
   ] as const) {
-    it(`caps ${field} on ${path} at the configured maximum and keeps a smaller value`, async () => {
-      await post({ ...body, [field]: MAX_OUTPUT_TOKENS * 10 }, { path });
-      expect(forwardedBody()[field]).toBe(MAX_OUTPUT_TOKENS);
-      seen.length = 0;
-      await post({ ...body, [field]: 7 }, { path });
-      expect(forwardedBody()[field]).toBe(7);
+    it(`forwards ${field} on ${path} unchanged, however large`, async () => {
+      await post({ ...body, [field]: 1_000_000 }, { path });
+      expect(forwardedBody()[field]).toBe(1_000_000);
+    });
+
+    it(`refuses a ${field} on ${path} that is not a positive integer`, async () => {
+      expect((await post({ ...body, [field]: 0 }, { path })).status).toBe(400);
+      expect(seen).toEqual([]);
     });
   }
 
-  it("sets the output cap when the client names none", async () => {
+  it("adds no output cap when the client names none, so the model's own maximum applies", async () => {
     await post(CHAT);
-    expect(forwardedBody().max_completion_tokens).toBe(MAX_OUTPUT_TOKENS);
+    expect(Object.keys(forwardedBody())).not.toContain("max_completion_tokens");
+    expect(Object.keys(forwardedBody())).not.toContain("max_tokens");
     seen.length = 0;
     await post({ model: "m", input: "hi" }, { path: "/v1/responses" });
-    expect(forwardedBody().max_output_tokens).toBe(MAX_OUTPUT_TOKENS);
+    expect(Object.keys(forwardedBody())).not.toContain("max_output_tokens");
   });
 
   it("is not taken from any client header", async () => {

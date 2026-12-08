@@ -14,7 +14,6 @@ export type GateConfig = {
   upstreamKey: string;
   port: number;
   maxBodyBytes: number;
-  maxOutputTokens: number;
   maxInFlightPerUser: number;
 };
 
@@ -47,7 +46,6 @@ type Env = Record<string, string | undefined>;
 const DEFAULTS: Env = {
   PORT: "8080",
   MAX_BODY_BYTES: String(2 * 1024 * 1024),
-  MAX_OUTPUT_TOKENS: "8192",
   MAX_IN_FLIGHT_PER_USER: "4",
   RECONCILE_INTERVAL_SECONDS: "300",
   ADMIN_MAX_BODY_BYTES: String(10 * 1024 * 1024),
@@ -113,7 +111,6 @@ function parseGate(env: Env): GateConfig {
     upstreamKey: read.text("LITELLM_KEY"),
     port,
     maxBodyBytes: read.integer("MAX_BODY_BYTES"),
-    maxOutputTokens: read.integer("MAX_OUTPUT_TOKENS"),
     maxInFlightPerUser: read.integer("MAX_IN_FLIGHT_PER_USER"),
   };
 }

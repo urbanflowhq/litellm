@@ -60,9 +60,6 @@ services:
       RESOURCE_URL: ${RESOURCE_URL:?run.sh sets it}
       LITELLM_URL: http://litellm:4000
       LITELLM_KEY: ${GATE_KEY:?run.sh sets it}
-      # LiteLLM holds back the price of the most output a request may ask for. The mock's high price would make the
-      # default cap's reservation larger than the budgets.
-      MAX_OUTPUT_TOKENS: "40"
     read_only: true
     ports:
       - "127.0.0.1:${GATE_PORT:-18080}:8080"

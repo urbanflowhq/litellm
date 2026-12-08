@@ -23,7 +23,7 @@ config:
     groupId: b67b6149-db58-4465-8bb6-46b2c221f445
     domain:
       host: litellm-admin.urbanflow.co
-      bound: false
+      bound: true
   # Providers reached with a key. Each one named here must have its key set, or the deploy fails.
   litellm:keyedProviders: [anthropic, openai]
   # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.

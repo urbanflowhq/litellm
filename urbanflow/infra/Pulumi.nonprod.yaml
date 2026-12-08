@@ -4,12 +4,10 @@ config:
   litellm:resourceGroupName: uf-litellm-nonprod
   litellm:owner: developers
   litellm:costCenter: product
-  # From the hub's `deployIdentities` stack output for litellm/nonprod, once vending has applied. The two resource IDs
-  # are written from the hub's naming rule; check them against the output. REPLACE-ME: appIdentityClientId is a
-  # placeholder, and the program refuses to run while it is all zeros.
+  # The hub's vended identities for litellm/nonprod, as Azure returned them on 2026-12-08.
   litellm:pullIdentityId: /subscriptions/ac3f1bda-582b-44ff-b4a6-bb87bf04bbb1/resourcegroups/uf-identities/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uf-litellm-nonprod-pull
   litellm:appIdentityId: /subscriptions/ac3f1bda-582b-44ff-b4a6-bb87bf04bbb1/resourcegroups/uf-identities/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uf-litellm-nonprod-app
-  litellm:appIdentityClientId: 00000000-0000-0000-0000-000000000000
+  litellm:appIdentityClientId: c1a10e65-74a0-4d8c-94f4-ba0c31e412ff
   # Clerk's production instance, the only one that exists. The operator chose on 2026-12-08 that nonprod trusts it.
   litellm:clerkIssuer: https://clerk.urbanflow.co
   # The URL clients call and send as the OAuth resource. Byte for byte: no trailing slash.

@@ -70,15 +70,15 @@ A 401 means the token was refused, a 400 names a body field the gate does not ac
 
 ## First deploy
 
-1. Merge the hub PR that adds `litellm` to the catalog, and wait for `vending` to apply. It creates the resource group, the deploy identity, the runtime identities with their roles, the state container, and the Key Vault key. The subscription also needs the `Microsoft.CognitiveServices` resource provider registered, which it was not on 2026-12-08.
-2. Create the `nonprod` GitHub environment in this repo with the hub's `stacks/bootstrap/github-environments.ts`, so that only `main` can use it.
-3. Copy the hub's `deployIdentities` output for litellm into `DEPLOY_CLIENT_ID` in the workflow and `litellm:appIdentityClientId` in the stack file.
-4. Run the workflow on `main`. The first run creates the Pulumi stack, uploads the stack file with its `secretsprovider` and `encryptedkey` lines as an artifact, and stops. Commit that file.
-5. The next run finds no registry in the stack's outputs, so it passes `registryOnly` and creates everything except the app. Its outputs `appFqdn` and `customDomainVerificationId` are the values the DNS records need.
-6. Open a hub PR that adds two records to `catalog/dns.yaml`, a CNAME from `litellm.urbanflow.co` to `appFqdn` and a TXT `asuid.litellm.urbanflow.co` holding `customDomainVerificationId`, and wait for it to apply. Azure checks both records when the host name is added to the app.
-7. Run the workflow again with `customDomain.bound` false. It pushes the gate image, creates the app with the host name unbound, and creates its managed certificate.
-8. Set `customDomain.bound` to true in the stack file and run the workflow again. It binds the host name to the certificate, then checks from outside that `/healthz` is 200, the metadata is served, `/v1/models` is 401 with its `WWW-Authenticate`, and `/key/generate` is 404.
-9. Configure the Clerk OAuth application so that it may request `resource=https://litellm.urbanflow.co`.
+The hub's vending stack applied on 2026-12-08. It created the resource group, the deploy identity, the runtime identities with their roles, the state container, and the Key Vault key, and the workflow and the stack file hold the IDs it returned. The subscription also needs every resource provider this program uses. The hub's `stacks/bootstrap/resource-providers.ts` lists them, `Microsoft.CognitiveServices` and `Microsoft.Network` among them, so check they are registered before the first run.
+
+1. Create the `nonprod` GitHub environment in this repo with the hub's `stacks/bootstrap/github-environments.ts`, so that only `main` can use it.
+2. Run the workflow on `main`. The first run creates the Pulumi stack, uploads the stack file with its `secretsprovider` and `encryptedkey` lines as an artifact, and stops. Commit that file.
+3. The next run finds no registry in the stack's outputs, so it passes `registryOnly` and creates everything except the app. Its outputs `appFqdn` and `customDomainVerificationId` are the values the DNS records need.
+4. Open a hub PR that adds two records to `catalog/dns.yaml`, a CNAME from `litellm.urbanflow.co` to `appFqdn` and a TXT `asuid.litellm.urbanflow.co` holding `customDomainVerificationId`, and wait for it to apply. Azure checks both records when the host name is added to the app.
+5. Run the workflow again with `customDomain.bound` false. It pushes the gate image, creates the app with the host name unbound, and creates its managed certificate.
+6. Set `customDomain.bound` to true in the stack file and run the workflow again. It binds the host name to the certificate, then checks from outside that `/healthz` is 200, the metadata is served, `/v1/models` is 401 with its `WWW-Authenticate`, and `/key/generate` is 404.
+7. Configure the Clerk OAuth application so that it may request `resource=https://litellm.urbanflow.co`.
 
 Pull requests run the checks only. To preview a change against Azure, run the workflow by hand on `main` with the preview box ticked.
 

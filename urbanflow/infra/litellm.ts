@@ -7,7 +7,14 @@ import { litellmConfig, modelNames } from "./litellm-config.ts";
 import { FOUNDRY_MODELS, type KeyedProvider } from "./models.ts";
 
 const APP = "litellm";
-const LOCATION = "southeastasia";
+// The registry and the log workspace. Neither has to share a region with what uses it.
+const HOME_LOCATION = "southeastasia";
+// The network and everything in it: the environment, its app and the database. southeastasia refuses new Burstable
+// Postgres servers on this subscription (SkuNotAvailable since 2026-12-08, support request open), so they run in
+// eastasia until it is granted. Moving back is a change of this constant: the names below carry it, so Pulumi
+// creates the new set before it deletes the old one.
+const REGION_CODES = { southeastasia: "sg", eastasia: "hk" } as const;
+const LOCATION: keyof typeof REGION_CODES = "eastasia";
 // Offers every model in FOUNDRY_MODELS as GlobalStandard, which southeastasia does not (checked 2026-12-08).
 const FOUNDRY_LOCATION = "eastus2";
 const GATE_REPOSITORY = "clerk-gate";
@@ -49,14 +56,15 @@ export type LitellmConfig = {
 
 export const names = (env: string) => {
   const base = `uf-${APP}-${env}`;
+  const regional = `${base}-${REGION_CODES[LOCATION]}`;
   return {
     base,
     registry: base.replaceAll("-", ""),
-    environment: `${base}-env`,
+    environment: `${regional}-env`,
     logs: `${base}-logs`,
-    app: `${base}-api`,
-    database: `${base}-pg`,
-    network: `${base}-vnet`,
+    app: `${regional}-api`,
+    database: `${regional}-pg`,
+    network: `${regional}-vnet`,
     databaseZone: `${base}-pg.private.postgres.database.azure.com`,
     foundry: `${base}-ai`,
   };
@@ -73,6 +81,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
 
   const logs = new azure.operationalinsights.Workspace("logs", {
     ...common,
+    location: HOME_LOCATION,
     workspaceName: n.logs,
     sku: { name: "PerGB2018" },
     retentionInDays: 30,
@@ -84,6 +93,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
 
   const registry = new azure.containerregistry.Registry("registry", {
     ...common,
+    location: HOME_LOCATION,
     registryName: n.registry,
     sku: { name: "Basic" },
     adminUserEnabled: false,

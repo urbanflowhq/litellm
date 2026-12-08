@@ -52,7 +52,7 @@ describe("the stack config", () => {
   });
 
   it("refuses a provider models.ts does not define", () => {
-    expect(() => parse({ keyedProviders: ["openai"] })).toThrow(/does not define/);
+    expect(() => parse({ keyedProviders: ["mistral"] })).toThrow(/does not define/);
   });
 
   for (const bad of [

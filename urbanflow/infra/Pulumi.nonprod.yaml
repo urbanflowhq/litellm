@@ -10,11 +10,10 @@ config:
   litellm:clerkIssuer: https://clerk.urbanflow.co
   # The URL clients call and send as the OAuth resource. Byte for byte: no trailing slash.
   litellm:resourceUrl: https://litellm.urbanflow.co
-  # Off while the app moves to japaneast: Azure accepts the host on the new app only once the hub's CNAME points at it.
-  # Back with bound false after the hub's DNS change, then bound true once that run has issued the certificate.
-  # litellm:customDomain:
-  #   host: litellm.urbanflow.co
-  #   bound: true
+  # bound goes to true once the hub's DNS records exist and a run with bound false has issued the certificate.
+  litellm:customDomain:
+    host: litellm.urbanflow.co
+    bound: false
   # Providers reached with a key. Each one named here must have its key set, or the deploy fails.
   litellm:keyedProviders: [anthropic, openai]
   # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.

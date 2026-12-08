@@ -14,6 +14,16 @@ config:
   litellm:customDomain:
     host: litellm.urbanflow.co
     bound: true
+  # LiteLLM's admin UI behind Entra sign-in. From the hub's vending outputs and the directory, 2026-12-08: the client ID
+  # of uf-litellm-nonprod-signin, the tenant, and the object ID of uf-developers, the only group admitted. The domain
+  # follows the same two runs as customDomain: bound false issues the certificate, bound true binds it.
+  litellm:admin:
+    tenantId: 903986ee-4650-4045-b737-0e2cc71ecc96
+    signInClientId: 4ee726e4-a91b-40ba-b5ad-939f30736679
+    groupId: b67b6149-db58-4465-8bb6-46b2c221f445
+    domain:
+      host: litellm-admin.urbanflow.co
+      bound: false
   # Providers reached with a key. Each one named here must have its key set, or the deploy fails.
   litellm:keyedProviders: [anthropic, openai]
   # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.

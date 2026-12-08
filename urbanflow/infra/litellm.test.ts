@@ -541,7 +541,7 @@ describe("the admin dashboard", () => {
     expect(env).toMatchObject({ UI_USERNAME: "admin", UI_PASSWORD: "generated-ui-password" });
     expect(container(api, "litellm").env.find((e) => e.name === "UI_PASSWORD")?.secretRef).toBe("ui-password");
     expect(env.PROXY_BASE_URL).toBe(
-      "https://uf-litellm-nonprod-hk-admin.proud-sea-1234.eastasia.azurecontainerapps.io",
+      "https://uf-litellm-nonprod-jp-admin.proud-sea-1234.japaneast.azurecontainerapps.io",
     );
   });
 
@@ -566,8 +566,8 @@ describe("the admin dashboard", () => {
     const { admin: adminApp } = await apps(await deploy({ admin }, { digest: DIGEST, liveAdminAuth: live }));
     const resolved = adminApp as App;
     expect(processEnv(resolved, "admin")).toMatchObject({
-      LITELLM_URL: `http://uf-litellm-nonprod-hk-api:${LITELLM_PORT}`,
-      WAKE_URL: "https://uf-litellm-nonprod-hk-api.proud-sea-1234.eastasia.azurecontainerapps.io/healthz",
+      LITELLM_URL: `http://uf-litellm-nonprod-jp-api:${LITELLM_PORT}`,
+      WAKE_URL: "https://uf-litellm-nonprod-jp-api.proud-sea-1234.japaneast.azurecontainerapps.io/healthz",
     });
     expect(container(resolved, "admin").command).toEqual(["node", "dist/main.js", "admin"]);
     expect(resolved.configuration.ingress).toMatchObject({

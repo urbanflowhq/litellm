@@ -19,14 +19,14 @@ beforeAll(async () => {
         if (args.type === "azure-native:containerregistry:Registry") state.loginServer = "uflitellmnonprod.azurecr.io";
         if (args.type === "azure-native:dbforpostgresql:Server") {
           state.name = args.inputs.serverName;
-          state.fullyQualifiedDomainName = "uf-litellm-nonprod-hk-pg.postgres.database.azure.com";
+          state.fullyQualifiedDomainName = "uf-litellm-nonprod-jp-pg.postgres.database.azure.com";
         }
         if (args.type === "azure-native:cognitiveservices:Account") state.name = args.inputs.accountName;
         if (args.type === "azure-native:network:VirtualNetwork") state.name = args.inputs.virtualNetworkName;
         if (args.type === "azure-native:privatedns:PrivateZone") state.name = args.inputs.privateZoneName;
         if (args.type === "azure-native:app:ManagedEnvironment") {
           state.name = args.inputs.environmentName;
-          state.defaultDomain = "proud-sea-1234.eastasia.azurecontainerapps.io";
+          state.defaultDomain = "proud-sea-1234.japaneast.azurecontainerapps.io";
         }
         if (args.type === "random:index/randomPassword:RandomPassword") state.result = `generated-${args.name}`;
         return { id: `${args.name}-id`, state };
@@ -274,7 +274,7 @@ describe("the custom domain", () => {
     const result = createLitellm({ ...cfg, customDomain: { host, bound: false } }, undefined);
     expect(result.app).toBeUndefined();
     expect(await resolve(result.appFqdn)).toBe(
-      "uf-litellm-nonprod-hk-api.proud-sea-1234.eastasia.azurecontainerapps.io",
+      "uf-litellm-nonprod-jp-api.proud-sea-1234.japaneast.azurecontainerapps.io",
     );
   });
 });
@@ -491,7 +491,7 @@ describe("the resources around the app", () => {
     const server = await resolve<{ sku: unknown }>(deployed.only("azure-native:dbforpostgresql:Server"));
     expect(server.sku).toEqual({ name: "Standard_B1ms", tier: "Burstable" });
     expect(secretValue(await appOf(deployed), "database-url")).toBe(
-      "postgresql://litellm:generated-database-password@uf-litellm-nonprod-hk-pg.postgres.database.azure.com:5432/litellm?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
+      "postgresql://litellm:generated-database-password@uf-litellm-nonprod-jp-pg.postgres.database.azure.com:5432/litellm?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
     );
   });
 

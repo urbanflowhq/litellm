@@ -58,7 +58,7 @@ The Clerk user ID is the only end user LiteLLM sees. The gate sets it in the `x-
 
 ## Budgets
 
-Each Clerk user gets the budget in `litellm:endUserBudget`, which starts at 5 USD per 30 days and 30 requests per minute. All users together get the ceiling in `litellm:gateKeyBudget`, 100 USD per 30 days, which is the budget of the gate's LiteLLM key. LiteLLM answers 422 once either is spent.
+Each Clerk user gets the budget in `litellm:endUserBudget`, which is 25 USD per 30 days and 30 requests per minute. All users together get the ceiling in `litellm:gateKeyBudget`, 300 USD per 30 days, which is the budget of the gate's LiteLLM key. LiteLLM answers 422 once either is spent.
 
 LiteLLM has no config setting for the budget row or for a restricted key, so the `bootstrap` container creates both through LiteLLM's admin API, then checks them every 5 minutes. It puts back the budget's `max_budget`, `budget_duration`, and `rpm_limit`, and the key's `allowed_routes`, `models`, `max_budget`, and `budget_duration`, and leaves every other field as it finds it. The gate's key may call inference routes and the configured models only. If the budget row is deleted, users have no budget of their own until the next check recreates it, though the key's ceiling still holds. The bootstrap never deletes a key and never unblocks one, so blocking the gate's key with `/key/block` stops all traffic until it is unblocked. After the gate key's secret is rotated, the old key stays in LiteLLM with its own spend, and an operator may delete it once no revision uses it.
 

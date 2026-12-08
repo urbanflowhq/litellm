@@ -20,10 +20,10 @@ config:
   litellm:keyedProviders: []
   # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.
   litellm:endUserBudget:
-    maxBudgetUsd: 5
+    maxBudgetUsd: 25
     duration: 30d
     rpm: 30
   # What all Clerk users together may spend per period, through the gate's key.
   litellm:gateKeyBudget:
-    maxBudgetUsd: 100
+    maxBudgetUsd: 300
     duration: 30d

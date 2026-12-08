@@ -47,7 +47,8 @@ export type KeyedProvider = {
 };
 
 // Claude is here and not in FOUNDRY_MODELS: on Foundry it is billed through the Marketplace, outside the credits.
-// GPT is here because Azure grants this subscription no quota for it. Each model is in
+// GPT is here because Azure grants this subscription no quota for it. Gemini's key belongs to the GCP project
+// urbanflow-gcp (citysyntax.io), whose billing account the operator chose on 2026-12-08. Each model is in
 // model_prices_and_context_window.json at the pinned image's release (v1.112.2, 2026-12-08).
 export const KEYED_PROVIDERS: readonly KeyedProvider[] = [
   {
@@ -63,5 +64,12 @@ export const KEYED_PROVIDERS: readonly KeyedProvider[] = [
     secret: "openai-api-key",
     config: "openaiApiKey",
     models: ["gpt-6-luna", "gpt-6.1-sol"],
+  },
+  {
+    name: "gemini",
+    env: "GEMINI_API_KEY",
+    secret: "gemini-api-key",
+    config: "geminiApiKey",
+    models: ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"],
   },
 ];

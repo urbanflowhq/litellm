@@ -155,6 +155,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REGISTRY_ONLY: ${{ steps.image.outputs.registry-only }}
         run: pulumi preview --stack "$STACK" --diff --non-interactive --config "litellm:registryOnly=$REGISTRY_ONLY"
       - name: up
@@ -165,6 +166,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REGISTRY_ONLY: ${{ steps.image.outputs.registry-only }}
         run: |
           pulumi up --stack "$STACK" --yes --non-interactive --config "litellm:registryOnly=$REGISTRY_ONLY"

@@ -1,5 +1,3 @@
-# The stack file has no secretsprovider or encryptedkey line yet. The deploy workflow's first run creates the stack
-# with the hub's Key Vault key and uploads this file with both lines added; commit that file (urbanflow/README.md).
 config:
   litellm:resourceGroupName: uf-litellm-nonprod
   litellm:owner: developers
@@ -27,3 +25,5 @@ config:
   litellm:gateKeyBudget:
     maxBudgetUsd: 300
     duration: 30d
+secretsprovider: azurekeyvault://uf-iac-state.vault.azure.net/keys/pulumi-state-litellm-nonprod
+encryptedkey: WnNabTZIa3JmX0RDSGEtb1RyektyQ1RzSDVycnh2MUtfNWs0NGYyUW5SQWkwM3dyT2dGSHdIRWJvSzJWLVhBU3BRRjdlRzE2c1Qtb1BZb29pZExycncxODE0dkhpeFlYaDh3dzJNWFVFZ0VJR3FHUkJiYmwyV29kVk9oNmF5UXFQMlNfOGMyNy1QSlBZSDhlWDFaRjJsRjczZE53OXBuZ1BUSGNhSUxZWVlDSUxybnlYTzRCaTF5cTJuNmU2OFhFYkFOc1ZHa0xNTGdEbktzYTA2ekg1MWFSMm0wVk5DdU9yblVvZWhIZDJDN3R6UmFSUHA3NVViTFNRYlBZdldSeFNYdUgybUxUNmNqWFAwYU9RZ2RhUmpXWlJJTHgwcGpkdndnMXVlcks3U2g2dnBEd2tDNXl5U3pxVHIybE91bmhNLVNOeklQY05WdEprR1hWZWl5Xzh5X2dvZVJ2ZzBFdWpVRXdsLTh4UExqLWsxcFFEalhKRGZLelp0bmdvbnB4aFMwbGRhTVI1aTlkRTlNVnF1empOaFNwV2xYUE1GelBoc09WYV84UGRQX2JlNFU4RXdxcjdFU29lQU9wNkNZNm5UU25Ia2k2eC1qNGFJejZ4ZHJxbzVhTVEwUC1iRDJ0Q01fSEVGaVJwM2xmaWJzdGFfVHNBUHJ3NVlGLVZvQWg=

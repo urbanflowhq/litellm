@@ -10,11 +10,12 @@ const APP = "litellm";
 // The registry and the log workspace. Neither has to share a region with what uses it.
 const HOME_LOCATION = "southeastasia";
 // The network and everything in it: the environment, its app and the database. southeastasia refuses new Burstable
-// Postgres servers on this subscription (SkuNotAvailable since 2026-12-08, support request open), so they run in
-// eastasia until it is granted. Moving back is a change of this constant: the names below carry it, so Pulumi
-// creates the new set before it deletes the old one.
-const REGION_CODES = { southeastasia: "sg", eastasia: "hk" } as const;
-const LOCATION: keyof typeof REGION_CODES = "eastasia";
+// Postgres servers on this subscription (SkuNotAvailable since 2026-12-08, support request open). eastasia refused
+// nothing, but Anthropic and OpenAI do not serve Hong Kong: Anthropic answered 403 "Request not allowed". japaneast
+// has Burstable Postgres and both providers, so the set runs there until southeastasia is granted. Moving is a change
+// of this constant: the names below carry its code.
+const REGION_CODES = { southeastasia: "sg", eastasia: "hk", japaneast: "jp" } as const;
+const LOCATION: keyof typeof REGION_CODES = "japaneast";
 // Offers every model in FOUNDRY_MODELS as GlobalStandard, which southeastasia does not (checked 2026-12-08).
 const FOUNDRY_LOCATION = "eastus2";
 const GATE_REPOSITORY = "clerk-gate";

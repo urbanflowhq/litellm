@@ -1,6 +1,7 @@
 import * as pulumi from "@pulumi/pulumi";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../clerk-gate/src/config.ts";
+import { type AuthSpec, authSpec, FIC_SECRET } from "./admin-auth.ts";
 import { LITELLM_IMAGE } from "./image.ts";
 import { createLitellm, GATE_PORT, LITELLM_PORT, type LitellmConfig } from "./litellm.ts";
 import { FOUNDRY_MODELS, KEYED_PROVIDERS } from "./models.ts";
@@ -97,10 +98,10 @@ const resolve = <T>(value: unknown): Promise<T> =>
 
 async function deploy(
   overrides: Partial<LitellmConfig> = {},
-  gate: { digest: string | undefined } = { digest: DIGEST },
+  gate: { digest: string | undefined; liveAdminAuth?: AuthSpec } = { digest: DIGEST },
 ) {
   registered = [];
-  createLitellm({ ...cfg, ...overrides }, gate.digest);
+  createLitellm({ ...cfg, ...overrides }, gate.digest, gate.liveAdminAuth);
   // Registration is asynchronous, and a resource registers only once the ones it depends on have.
   do await new Promise((tick) => setTimeout(tick, 5));
   while (inFlight > 0);
@@ -506,5 +507,96 @@ describe("the resources around the app", () => {
     expect(types).not.toContain("azure-native:app:ContainerApp");
     expect(types).toContain("azure-native:containerregistry:Registry");
     expect(types).toContain("azure-native:dbforpostgresql:Server");
+  });
+});
+
+describe("the admin dashboard", () => {
+  const TENANT = "903986ee-4650-4045-b737-0e2cc71ecc96";
+  const SIGN_IN = "5a5a5a5a-1b1b-4c4c-8d8d-9e9e9e9e9e9e";
+  const GROUP = "b67b6149-db58-4465-8bb6-46b2c221f445";
+  const admin = { tenantId: TENANT, signInClientId: SIGN_IN, groupId: GROUP };
+  const live = authSpec({ tenantId: TENANT, signInClientId: SIGN_IN });
+  const apps = async (deployed: Awaited<ReturnType<typeof deploy>>) => {
+    const found = deployed.all.filter((r) => r.type === "azure-native:app:ContainerApp");
+    const byName = Object.fromEntries(
+      await Promise.all(found.map(async (r) => [r.name, await resolve<App>(r.inputs)] as const)),
+    );
+    return { api: byName.api as App, admin: byName.admin as App | undefined };
+  };
+
+  it("is absent without admin config, and LiteLLM keeps its UI off and its port to itself", async () => {
+    const { api, admin: adminApp } = await apps(await deploy());
+    expect(adminApp).toBeUndefined();
+    expect(api.configuration.ingress.additionalPortMappings).toBeUndefined();
+    expect(processEnv(api, "litellm").DISABLE_ADMIN_UI).toBe("True");
+  });
+
+  it("opens LiteLLM's port inside the environment only, and turns on its UI behind a generated password", async () => {
+    const { api } = await apps(await deploy({ admin }));
+    expect(api.configuration.ingress.additionalPortMappings).toEqual([
+      { external: false, targetPort: LITELLM_PORT, exposedPort: LITELLM_PORT },
+    ]);
+    const env = processEnv(api, "litellm");
+    expect(env.DISABLE_ADMIN_UI).toBeUndefined();
+    expect(env).toMatchObject({ UI_USERNAME: "admin", UI_PASSWORD: "generated-ui-password" });
+    expect(container(api, "litellm").env.find((e) => e.name === "UI_PASSWORD")?.secretRef).toBe("ui-password");
+    expect(env.PROXY_BASE_URL).toBe(
+      "https://uf-litellm-nonprod-jp-admin.proud-sea-1234.japaneast.azurecontainerapps.io",
+    );
+  });
+
+  it("signs every request in with the hub's sign-in app, and protects that config from replacement", async () => {
+    const deployed = await deploy({ admin });
+    const auth = await resolve<AuthSpec>(deployed.only("azure-native:app:ContainerAppsAuthConfig"));
+    expect(auth).toMatchObject(live);
+    expect(protectedNames).toContain("admin-auth");
+    const { admin: adminApp } = await apps(deployed);
+    expect(secretValue(adminApp as App, FIC_SECRET)).toBe(APP_IDENTITY_CLIENT_ID);
+  });
+
+  it("forwards nothing until a run finds the auth config live", async () => {
+    const { admin: adminApp } = await apps(await deploy({ admin }));
+    const env = processEnv(adminApp as App, "admin");
+    expect(env.LITELLM_URL).toBeUndefined();
+    expect(env).toMatchObject({ ADMIN_GROUP_ID: GROUP, PORT: String(GATE_PORT) });
+    expect(env.LITELLM_MASTER_KEY).toBeUndefined();
+  });
+
+  it("forwards to LiteLLM's internal port once the auth config is live, and wakes LiteLLM through its public host", async () => {
+    const { admin: adminApp } = await apps(await deploy({ admin }, { digest: DIGEST, liveAdminAuth: live }));
+    const resolved = adminApp as App;
+    expect(processEnv(resolved, "admin")).toMatchObject({
+      LITELLM_URL: `http://uf-litellm-nonprod-jp-api:${LITELLM_PORT}`,
+      WAKE_URL: "https://uf-litellm-nonprod-jp-api.proud-sea-1234.japaneast.azurecontainerapps.io/healthz",
+    });
+    expect(container(resolved, "admin").command).toEqual(["node", "dist/main.js", "admin"]);
+    expect(resolved.configuration.ingress).toMatchObject({
+      external: true,
+      allowInsecure: false,
+      targetPort: GATE_PORT,
+    });
+  });
+
+  it("stays closed when the live config lets anyone through", async () => {
+    const open = { ...live, globalValidation: { unauthenticatedClientAction: "AllowAnonymous" as const } };
+    const { admin: adminApp } = await apps(await deploy({ admin }, { digest: DIGEST, liveAdminAuth: open }));
+    expect(processEnv(adminApp as App, "admin").LITELLM_URL).toBeUndefined();
+  });
+
+  it("adds its custom domain unbound with a certificate, then binds it", async () => {
+    const domain = { host: "litellm-admin.urbanflow.example", bound: false };
+    const unbound = await deploy({ admin: { ...admin, domain } });
+    expect((await apps(unbound)).admin?.configuration.ingress.customDomains).toEqual([
+      { name: domain.host, bindingType: "Disabled" },
+    ]);
+    expect(unbound.all.filter((r) => r.type === "azure-native:app:ManagedCertificate").map((r) => r.name)).toEqual([
+      "admin-domain",
+    ]);
+    const bound = await deploy({ admin: { ...admin, domain: { ...domain, bound: true } } });
+    const { api, admin: adminApp } = await apps(bound);
+    expect(adminApp?.configuration.ingress.customDomains).toEqual([
+      { name: domain.host, bindingType: "SniEnabled", certificateId: "admin-domain-id" },
+    ]);
+    expect(processEnv(api, "litellm").PROXY_BASE_URL).toBe(`https://${domain.host}`);
   });
 });

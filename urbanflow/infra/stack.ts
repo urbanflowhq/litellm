@@ -1,7 +1,7 @@
 import type * as pulumi from "@pulumi/pulumi";
 import type { EndUserBudget, GateKeyLimits } from "../clerk-gate/src/config.ts";
 import { DIGEST } from "./image.ts";
-import type { LitellmConfig } from "./litellm.ts";
+import type { AdminConfig, LitellmConfig } from "./litellm.ts";
 import { KEYED_PROVIDERS } from "./models.ts";
 
 /** The stack's config as Pulumi reads it: a value is a string, an object is parsed YAML. */
@@ -29,11 +29,12 @@ export function parseStack(
     if (value === undefined) throw new Error(`config ${key} is not set`);
     return value;
   };
-  const guid = (key: string): string => {
-    const value = require(key);
-    if (!GUID.test(value) || /^[0-]+$/.test(value)) throw new Error(`config ${key} must be a real GUID, not ${value}`);
+  const guidValue = (key: string, value: string | undefined): string => {
+    if (value === undefined || !GUID.test(value) || /^[0-]+$/.test(value))
+      throw new Error(`config ${key} must be a real GUID, not ${value}`);
     return value;
   };
+  const guid = (key: string): string => guidValue(key, require(key));
   const issuer = require("clerkIssuer");
   if (!URL.canParse(issuer) || new URL(issuer).origin !== issuer || !issuer.startsWith("https://"))
     throw new Error(`config clerkIssuer must be an https origin with no path, not ${issuer}`);
@@ -51,6 +52,19 @@ export function parseStack(
     throw new Error(
       `config resourceUrl ${resourceUrl} must be on customDomain ${customDomain.host}, where clients call`,
     );
+
+  const adminRaw = read.getObject<Partial<AdminConfig>>("admin");
+  const admin: AdminConfig | undefined =
+    adminRaw === undefined
+      ? undefined
+      : {
+          tenantId: guidValue("admin.tenantId", adminRaw.tenantId),
+          signInClientId: guidValue("admin.signInClientId", adminRaw.signInClientId),
+          groupId: guidValue("admin.groupId", adminRaw.groupId),
+          domain: adminRaw.domain,
+        };
+  if (admin?.domain !== undefined && admin.domain.host === customDomain?.host)
+    throw new Error(`config admin.domain ${admin.domain.host} must differ from customDomain, where the gate serves`);
 
   // A provider named here must have its key. A key that goes missing fails the deploy instead of dropping the models
   // that clients already use.
@@ -97,6 +111,7 @@ export function parseStack(
     keyedProviders,
     // Scale to zero: an idle nonprod costs nothing, and the first request after idle waits for LiteLLM to start.
     minReplicas: Number(read.get("minReplicas") ?? "0"),
+    admin,
   };
   return { cfg, digest };
 }

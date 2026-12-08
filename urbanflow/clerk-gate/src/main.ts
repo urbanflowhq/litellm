@@ -1,8 +1,9 @@
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createAdmin, createWake } from "./admin.ts";
 import { createVerifier } from "./auth.ts";
 import { reconcile } from "./bootstrap.ts";
-import { type BootstrapConfig, type GateConfig, isRole, parseConfig } from "./config.ts";
+import { type AdminConfig, type BootstrapConfig, type GateConfig, isRole, parseConfig } from "./config.ts";
 import { cached, createGate, keyWorks } from "./gate.ts";
 
 const log = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
@@ -16,6 +17,16 @@ function serveGate(config: GateConfig): void {
   // Container Apps closes idle connections after four minutes; outlive it so the gate never closes first.
   server.keepAliveTimeout = 250_000;
   server.listen(config.port, () => log({ listening: config.port }));
+  process.on("SIGTERM", () => server.close(() => process.exit(0)));
+}
+
+function serveAdmin(config: AdminConfig): void {
+  const server = createServer(createAdmin({ config, log, wake: createWake(config) }));
+  server.headersTimeout = 10_000;
+  // Long enough to start LiteLLM from zero and then answer.
+  server.requestTimeout = config.wakeTimeoutMs + config.upstreamTimeoutMs;
+  server.keepAliveTimeout = 250_000;
+  server.listen(config.port, () => log({ listening: config.port, forwarding: config.upstream !== undefined }));
   process.on("SIGTERM", () => server.close(() => process.exit(0)));
 }
 
@@ -35,6 +46,7 @@ async function runBootstrap(config: BootstrapConfig): Promise<never> {
 }
 
 const role = process.argv[2];
-if (!isRole(role)) throw new Error(`usage: main.js gate|bootstrap, not ${role}`);
+if (!isRole(role)) throw new Error(`usage: main.js gate|bootstrap|admin, not ${role}`);
 if (role === "gate") serveGate(parseConfig("gate", process.env));
+else if (role === "admin") serveAdmin(parseConfig("admin", process.env));
 else await runBootstrap(parseConfig("bootstrap", process.env));

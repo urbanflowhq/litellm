@@ -101,7 +101,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
     addressPrefix: ADDRESS_SPACE.environment,
     delegations: [{ name: "container-apps", serviceName: "Microsoft.App/environments" }],
   });
-  // Azure refuses concurrent subnet writes on one network, so the second subnet waits for the first.
+  // Azure can refuse concurrent subnet writes on one network, so the second subnet waits for the first.
   const databaseSubnet = new azure.network.Subnet(
     "database-subnet",
     {
@@ -136,7 +136,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
     ...common,
     environmentName: n.environment,
     workloadProfiles: [{ name: "Consumption", workloadProfileType: "Consumption" }],
-    // Not internal: the gate's ingress stays on the environment's public address.
+    // External, so the gate's ingress keeps the environment's public address.
     vnetConfiguration: { infrastructureSubnetId: environmentSubnet.id, internal: false },
     appLogsConfiguration: {
       destination: "log-analytics",
@@ -171,8 +171,8 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
     serverName: database.name,
     databaseName: DATABASE,
   });
-  // sslrootcert, not sslmode alone: without it LiteLLM takes its migration lock over a connection that checks no
-  // certificate.
+  // Without sslrootcert, LiteLLM takes its migration lock over a connection that checks no certificate, whatever
+  // sslmode says.
   const databaseUrl = pulumi.interpolate`postgresql://${DATABASE_ADMIN}:${databasePassword}@${database.fullyQualifiedDomainName}:5432/${DATABASE}?sslmode=verify-full&sslrootcert=${SYSTEM_CA_BUNDLE}`;
 
   const foundry = new azure.cognitiveservices.Account("foundry", {

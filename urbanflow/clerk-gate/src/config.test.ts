@@ -29,7 +29,6 @@ describe("the gate's config", () => {
       upstreamKey: "gate-key",
       port: 8080,
       maxBodyBytes: 2 * 1024 * 1024,
-      maxOutputTokens: 8192,
       maxInFlightPerUser: 4,
     });
   });
@@ -59,7 +58,7 @@ describe("the gate's config", () => {
     });
   }
 
-  for (const name of ["MAX_BODY_BYTES", "MAX_OUTPUT_TOKENS", "MAX_IN_FLIGHT_PER_USER"]) {
+  for (const name of ["MAX_BODY_BYTES", "MAX_IN_FLIGHT_PER_USER"]) {
     it(`refuses a ${name} that is not a positive integer`, () => {
       expect(() => parseConfig("gate", { ...gateEnv, [name]: "0" })).toThrow(name);
       expect(() => parseConfig("gate", { ...gateEnv, [name]: "1.5" })).toThrow(name);

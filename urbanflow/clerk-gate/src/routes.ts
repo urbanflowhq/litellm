@@ -1,19 +1,19 @@
 /**
  * What the gate does with one top-level body field. `pass` forwards it unchanged. `model` admits one model name: LiteLLM
  * sends a comma-separated name to every model in it while holding back the budget of one. `messages` admits a list of
- * messages, not the list of lists LiteLLM runs as a batch. `outputTokens` caps it at the configured maximum. `single`
+ * messages, not the list of lists LiteLLM runs as a batch. `outputTokens` admits a positive integer and forwards it
+ * unchanged: LiteLLM holds the price of that many output tokens, or of the model's maximum if smaller. `single`
  * caps a choice count at 1. `functionTools` admits only tools the client runs itself, so no provider-side tool (web
  * search, code interpreter, remote MCP) bills outside LiteLLM's token prices.
  */
 type FieldRule = "pass" | "model" | "messages" | "outputTokens" | "single" | "functionTools";
 
 /**
- * A POST route's body. Only `fields` may appear; any other key is refused with 400. `defaultOutputTokens` is the
- * field the cap is written to when the client names none. `fixed` is written over the client's body.
+ * A POST route's body. Only `fields` may appear; any other key is refused with 400. `fixed` is written over the client's
+ * body.
  */
 export type BodySchema = {
   fields: Readonly<Record<string, FieldRule>>;
-  defaultOutputTokens?: string;
   fixed?: Readonly<Record<string, unknown>>;
 };
 
@@ -47,7 +47,6 @@ const CHAT: BodySchema = {
     prompt_cache_key: "pass",
     prediction: "pass",
   },
-  defaultOutputTokens: "max_completion_tokens",
 };
 
 const RESPONSES: BodySchema = {
@@ -69,7 +68,6 @@ const RESPONSES: BodySchema = {
     prompt_cache_key: "pass",
     store: "pass",
   },
-  defaultOutputTokens: "max_output_tokens",
   // Nothing is kept at the provider between requests, so no request can read another user's stored state.
   fixed: { store: false },
 };
@@ -101,13 +99,8 @@ const isObject = (value: unknown) => typeof value === "object" && value !== null
 
 export type Shaped = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
 
-/** The body LiteLLM gets: the client's allowed fields, capped, with `fixed` applied and the end user set to `sub`. */
-export function shapeBody(
-  schema: BodySchema,
-  body: Record<string, unknown>,
-  sub: string,
-  maxOutputTokens: number,
-): Shaped {
+/** The body LiteLLM gets: the client's allowed fields, with `fixed` applied and the end user set to `sub`. */
+export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub: string): Shaped {
   const shaped: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(body)) {
     const rule = Object.hasOwn(schema.fields, name) ? schema.fields[name] : undefined;
@@ -130,7 +123,7 @@ export function shapeBody(
       case "outputTokens":
         if (!Number.isInteger(value) || (value as number) < 1)
           return { ok: false, message: `${name} must be a positive integer` };
-        shaped[name] = Math.min(value as number, maxOutputTokens);
+        shaped[name] = value;
         break;
       case "single":
         shaped[name] = 1;
@@ -146,7 +139,5 @@ export function shapeBody(
       }
     }
   }
-  const capped = Object.entries(schema.fields).some(([name, rule]) => rule === "outputTokens" && name in shaped);
-  if (!capped && schema.defaultOutputTokens !== undefined) shaped[schema.defaultOutputTokens] = maxOutputTokens;
   return { ok: true, body: { ...shaped, ...schema.fixed, user: sub } };
 }

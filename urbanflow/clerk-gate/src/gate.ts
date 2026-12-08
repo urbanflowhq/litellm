@@ -129,7 +129,7 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
         send(res, parsed);
         return parsed.status;
       }
-      const shaped = shapeBody(route.body, parsed, sub, config.maxOutputTokens);
+      const shaped = shapeBody(route.body, parsed, sub);
       if (!shaped.ok) {
         refuse("body", { status: 400, detail: shaped.message, sub });
         send(res, { status: 400, message: shaped.message });

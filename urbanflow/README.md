@@ -1,0 +1,101 @@
+# urbanflow deployment
+
+This directory holds everything urbanflow adds to its LiteLLM fork, so that syncing with upstream never conflicts. It runs LiteLLM on Azure nonprod for urbanflow's desktop app and the harness inside it, which call it with Clerk OAuth access tokens. The only file outside it is `.github/workflows/urbanflow-deploy.yml`.
+
+## What runs where
+
+Everything lives in the resource group `uf-litellm-nonprod`, which the hub (`urbanflow-iac`) vends together with the deploy identity and the two runtime identities. The Pulumi program in `infra/` creates the rest.
+
+One Container App, `uf-litellm-nonprod-api`, runs three containers in each replica, and clients reach it at `https://litellm.urbanflow.co`. `gate` is built from `clerk-gate/`, and it is the only container that ingress reaches. `bootstrap` runs the same image with another command, has no port, and is the only container besides LiteLLM that holds the master key. `litellm` is the published LiteLLM image pinned by digest in `infra/image.ts`, and it listens on port 4000, which ingress never publishes. The gate reaches it over the replica's loopback interface. The app scales to zero when idle and never past one replica. The first request after an idle period waits for LiteLLM to start, which took 30 seconds on a workstation and will take longer on Azure because the image is pulled first. Set `litellm:minReplicas` to 1 to keep it warm.
+
+LiteLLM keeps its spend logs and end-user budgets in a Burstable B1ms Postgres Flexible Server in southeastasia, with a password that Pulumi generates. The server has no public endpoint, and the app reaches it over a private network. It calls an Azure AI Foundry account in eastus2 as the hub's `uf-litellm-nonprod-app` identity, with no key. `infra/models.ts` lists the Foundry deployments, which are `gpt-6-luna`, `gpt-6.1-sol`, and `deepseek-v4-flash`. All three are sold by Azure, so the startup credits pay for them. Claude on Foundry is billed through the Marketplace and is not covered, so Claude is offered only with an Anthropic key.
+
+The stack file lists `anthropic` in `litellm:keyedProviders`, so the deploy offers `claude-sonnet-5-5` and `claude-haiku-5-5` once the `nonprod` GitHub environment of this repo has the secret `ANTHROPIC_API_KEY`. Until it does, the deploy fails and its error names that secret and that environment. A provider listed without its key always fails the deploy, so a lost secret never silently removes models that clients use. To stop serving Claude, remove `anthropic` from the list.
+
+Every model is listed by name, spelled as LiteLLM's cost map spells it, because LiteLLM writes no spend for a model it cannot price. LiteLLM also refuses any model it has no price for (`block_requests_for_models_without_pricing`) and refuses a request when it cannot read back the current spend (`fail_closed_budget_enforcement`).
+
+## Network
+
+The virtual network `uf-litellm-nonprod-vnet` in southeastasia holds 10.10.0.0/24 and two subnets. The `environment` subnet, 10.10.0.0/27, is delegated to `Microsoft.App/environments` and holds the Container Apps environment, which runs the Consumption workload profile. The `database` subnet, 10.10.0.32/28, is delegated to `Microsoft.DBforPostgreSQL/flexibleServers` and holds the Postgres server, which has public access disabled and no firewall rule. The private DNS zone `uf-litellm-nonprod-pg.private.postgres.database.azure.com` is linked to the network, so the server's name resolves to its private address from inside it. The rest of the /24 is free.
+
+Both subnets are the smallest Azure allows, and neither can grow once something runs in it. Microsoft Learn's [Container Apps virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) (updated 2026-05-19) asks a workload profiles environment for a /27 delegated to `Microsoft.App/environments`, where a consumption-only environment needs an undelegated /23. A /27 holds 90 Consumption replicas, and the app runs one. The page also says that an external environment receives its inbound traffic on the infrastructure's public IP rather than through the subnet, so the environment is not internal and the gate keeps its public address. The [Postgres private access page](https://learn.microsoft.com/en-us/azure/postgresql/network/concepts-networking-private) (updated 2026-09-06) asks for a /28 and a zone name that ends in `.postgres.database.azure.com`.
+
+Azure puts the environment's load balancer and two static public IPs, one for ingress and one for egress, in a resource group of its own whose name starts with `ME_`. They are billed outside `uf-litellm-nonprod`, so the hub's budget for that group does not count them. Azure copies the environment's tags onto them.
+
+LiteLLM connects with `sslmode=verify-full` and names the image's CA bundle as `sslrootcert`. The bundle holds DigiCert Global Root G2 and Microsoft RSA Root CA 2017, the roots that the [TLS page](https://learn.microsoft.com/en-us/azure/postgresql/security/security-tls) (updated 2026-07-16) names. With `sslmode` alone, LiteLLM takes its migration lock over a connection that checks no certificate. The host is the server's own name, `uf-litellm-nonprod-pg.postgres.database.azure.com`, which the certificate covers and which resolves through the private zone.
+
+## What the gate checks
+
+LiteLLM's own JWT auth needs an Enterprise licence, so `clerk-gate` checks Clerk OAuth access tokens in front of it, the same way the data platform's Clerk door does. A request passes only if its bearer token meets all of these.
+
+- The JWS header `typ` is `at+jwt`, so Clerk session tokens and JWT-template tokens are refused.
+- It is signed with RS256 by a key from `https://clerk.urbanflow.co/.well-known/jwks.json`.
+- `iss` is `https://clerk.urbanflow.co`.
+- `aud` is `https://litellm.urbanflow.co`, or is a list that holds it, compared byte for byte.
+- `exp`, `iss`, `aud`, `sub`, and `client_id` are present, and `exp` has not passed by more than 60 seconds.
+- `sub` is a Clerk user ID, `user_` followed by letters and digits.
+
+Any other token gets a 401 with `WWW-Authenticate: Bearer resource_metadata="https://litellm.urbanflow.co/.well-known/oauth-protected-resource"`. That URL serves the RFC 9728 metadata, which names the resource and the Clerk instance as its authorization server. When the gate cannot fetch Clerk's keys it answers 503 with `retry-after` instead, because the token may be fine.
+
+The gate accepts a token from any OAuth application on the Clerk instance and logs its `client_id` with each request. The operator chose on 2026-12-08 not to pin the application yet. Until a pin is added, any OAuth application on the instance that may request `resource=https://litellm.urbanflow.co` can spend the budgets below.
+
+Nonprod trusts Clerk's production instance, `clerk.urbanflow.co`, which the operator chose on 2026-12-08.
+
+## What the gate forwards
+
+The gate forwards these routes and answers 404 to everything else, including every management route, the admin UI, and `/v1/messages`. `clerk-gate/src/routes.ts` is the whole list.
+
+| Method | Path |
+| --- | --- |
+| POST | `/v1/chat/completions`, `/chat/completions` |
+| POST | `/v1/responses`, `/responses` |
+| POST | `/v1/embeddings`, `/embeddings` |
+| GET | `/v1/models`, `/models` |
+
+Each POST route has a list of the body fields it accepts, and a body with any other field gets a 400 that names it. `model` must name one model, because LiteLLM sends a comma-separated name to every model in it while holding back the budget of one. The lists hold the documented OpenAI request parameters that a client needs for generation, tool calling, structured output, and streaming with usage. They leave out every field that names the end user, keeps state at the provider, buys a priced tier or a provider-side tool, or is one of LiteLLM's own controls, such as `custom_llm_provider`, `fallbacks`, `metadata`, `user`, `background`, and `previous_response_id`. Tools must be `function` or `custom` tools. The gate sets `store` to false on responses, caps `n` at 1, and caps `max_tokens`, `max_completion_tokens`, and `max_output_tokens` at 8192, which it also sets when the client names none. LiteLLM holds back the price of that many output tokens from the budgets before each request.
+
+The Clerk user ID is the only end user LiteLLM sees. The gate sets it in the `x-litellm-customer-id` header, which LiteLLM reads before anything else, and as `user` in the body. It forwards no client header except `accept`, and it drops the query string. A user may have 4 requests in flight at once, and a body may be 2 MiB. A request stays in flight until LiteLLM has answered in full: when a client hangs up, the gate keeps reading the answer for up to 5 minutes, so LiteLLM bills all of it and a client cannot start more provider calls by hanging up. When LiteLLM answers with a server error, the client gets a fixed error with the `x-litellm-call-id`, and the gate logs LiteLLM's own message.
+
+## Budgets
+
+Each Clerk user gets the budget in `litellm:endUserBudget`, which is 25 USD per 30 days and 30 requests per minute. All users together get the ceiling in `litellm:gateKeyBudget`, 300 USD per 30 days, which is the budget of the gate's LiteLLM key. LiteLLM answers 422 once either is spent.
+
+LiteLLM has no config setting for the budget row or for a restricted key, so the `bootstrap` container creates both through LiteLLM's admin API, then checks them every 5 minutes. It puts back the budget's `max_budget`, `budget_duration`, and `rpm_limit`, and the key's `allowed_routes`, `models`, `max_budget`, and `budget_duration`, and leaves every other field as it finds it. The gate's key may call inference routes and the configured models only. If the budget row is deleted, users have no budget of their own until the next check recreates it, though the key's ceiling still holds. The bootstrap never deletes a key and never unblocks one, so blocking the gate's key with `/key/block` stops all traffic until it is unblocked. After the gate key's secret is rotated, the old key stays in LiteLLM with its own spend, and an operator may delete it once no revision uses it.
+
+## Getting a token
+
+The desktop app signs in with OAuth 2.1 and PKCE against `https://clerk.urbanflow.co`, through a Clerk OAuth application that may request the resource `https://litellm.urbanflow.co`. It sends that exact string as the RFC 8707 `resource` parameter, so Clerk puts it in the token's `aud`, and it calls the same URL. The token lasts 24 hours. An OpenAI SDK works when its base URL is `https://litellm.urbanflow.co/v1` and its API key is the access token.
+
+```ts
+const client = new OpenAI({ baseURL: "https://litellm.urbanflow.co/v1", apiKey: accessToken });
+const stream = await client.chat.completions.create({
+  model: "gpt-6-luna",
+  stream: true,
+  stream_options: { include_usage: true },
+  messages: [{ role: "user", content: "Hello" }],
+});
+```
+
+A 401 means the token was refused, a 400 names a body field the gate does not accept, a 422 means a budget is spent, and a 429 means too many requests are in flight.
+
+## First deploy
+
+The hub's vending stack applied on 2026-12-08. It created the resource group, the deploy identity, the runtime identities with their roles, the state container, and the Key Vault key, and the workflow and the stack file hold the IDs it returned. The subscription also needs every resource provider this program uses. The hub's `stacks/bootstrap/resource-providers.ts` lists them, `Microsoft.CognitiveServices` and `Microsoft.Network` among them, so check they are registered before the first run.
+
+1. Create the `nonprod` GitHub environment in this repo with the hub's `stacks/bootstrap/github-environments.ts`, so that only `main` can use it. Add the secret `ANTHROPIC_API_KEY` to it, because every run that runs the program needs the key of each provider in `litellm:keyedProviders`.
+2. Run the workflow on `main`. The first run creates the Pulumi stack, uploads the stack file with its `secretsprovider` and `encryptedkey` lines as an artifact, and stops. Commit that file.
+3. The next run finds no registry in the stack's outputs, so it passes `registryOnly` and creates everything except the app. Its outputs `appFqdn` and `customDomainVerificationId` are the values the DNS records need.
+4. Open a hub PR that adds two records to `catalog/dns.yaml`, a CNAME from `litellm.urbanflow.co` to `appFqdn` and a TXT `asuid.litellm.urbanflow.co` holding `customDomainVerificationId`, and wait for it to apply. Azure checks both records when the host name is added to the app.
+5. Run the workflow again with `customDomain.bound` false. It pushes the gate image, creates the app with the host name unbound, and creates its managed certificate.
+6. Set `customDomain.bound` to true in the stack file and run the workflow again. It binds the host name to the certificate, then checks from outside that `/healthz` is 200, the metadata is served, `/v1/models` is 401 with its `WWW-Authenticate`, and `/key/generate` is 404.
+7. Configure the Clerk OAuth application so that it may request `resource=https://litellm.urbanflow.co`.
+
+Pull requests run the checks only. To preview a change against Azure, run the workflow by hand on `main` with the preview box ticked.
+
+## Open operator decisions
+
+These are not part of this deployment yet. LiteLLM signs in to Postgres as the server's admin with a password. A non-admin role and Entra sign-in, which the fork supports as `AZURE_POSTGRESQL_AUTH`, wait for an operator decision. So do pinning the accepted OAuth applications and a `minReplicas` above zero.
+
+## Checking a change locally
+
+`npm ci && npm test` in `clerk-gate/` and in `infra/` run the unit tests. `clerk-gate/e2e/run.sh` needs Docker. It starts the gate, the bootstrap, the pinned LiteLLM image, Postgres, and a static key set in place of Clerk. It checks completions, streaming with usage, tool calling, a stateless responses call, every token refusal, the metadata, the 404s, the refused body fields, an unpriced model, the Clerk user ID in the spend log, one user's budget and then the gate key's ceiling running out, the bootstrap undoing a change to the key, that the gate holds no master key, and the 503 while the key set is down.

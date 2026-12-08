@@ -1,0 +1,88 @@
+# The deployed replica, the gate and the bootstrap in front of the pinned LiteLLM image, with Postgres and a static
+# key set standing in for Clerk. run.sh generates everything under ./.run, this file's secrets included.
+name: clerk-gate-e2e
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?run.sh sets it}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d litellm -U litellm"]
+      interval: 1s
+      retries: 30
+
+  issuer:
+    image: node:22-alpine
+    command:
+      - node
+      - -e
+      - |
+        const { createServer } = require("node:http");
+        const { readFileSync } = require("node:fs");
+        createServer((req, res) =>
+          req.url === "/.well-known/jwks.json"
+            ? res.end(readFileSync("/issuer/.well-known/jwks.json"))
+            : res.writeHead(404).end(),
+        ).listen(8080);
+    volumes:
+      - ./.run/issuer/.well-known:/issuer/.well-known:ro
+
+  litellm:
+    image: ${LITELLM_IMAGE:?run.sh sets it from urbanflow/infra/image.ts}
+    command: ["--config", "/etc/litellm/config.yaml"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?run.sh sets it}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?run.sh sets it}
+      LITELLM_MIGRATION_DIR: /tmp/litellm-migrations
+      DATABASE_URL: postgresql://litellm:${DB_PASSWORD}@db:5432/litellm
+      NO_DOCS: "True"
+      DISABLE_ADMIN_UI: "True"
+    volumes:
+      - ./.run/litellm-config.json:/etc/litellm/config.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.cache
+    # Published for the checks that show what the gate hides. The deployed app publishes the gate's port only.
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-14000}:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gate:
+    build: ..
+    environment:
+      CLERK_ISSUER: http://issuer:8080
+      CLERK_GATE_ALLOW_HTTP_ISSUER: "true"
+      RESOURCE_URL: ${RESOURCE_URL:?run.sh sets it}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEY: ${GATE_KEY:?run.sh sets it}
+      # LiteLLM holds back the price of the most output a request may ask for. The mock's high price would make the
+      # default cap's reservation larger than the budgets.
+      MAX_OUTPUT_TOKENS: "40"
+    read_only: true
+    ports:
+      - "127.0.0.1:${GATE_PORT:-18080}:8080"
+    depends_on: [litellm, issuer]
+
+  bootstrap:
+    build: ..
+    command: ["node", "dist/main.js", "bootstrap"]
+    environment:
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEY: ${GATE_KEY}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      END_USER_BUDGET_ID: ${END_USER_BUDGET_ID:?run.sh sets it}
+      END_USER_BUDGET_USD: ${END_USER_BUDGET_USD:?run.sh sets it}
+      END_USER_BUDGET_DURATION: ${END_USER_BUDGET_DURATION:?run.sh sets it}
+      END_USER_RPM: ${END_USER_RPM:?run.sh sets it}
+      GATE_KEY_BUDGET_USD: ${GATE_KEY_BUDGET_USD:?run.sh sets it}
+      GATE_KEY_BUDGET_DURATION: ${GATE_KEY_BUDGET_DURATION:?run.sh sets it}
+      GATE_KEY_MODELS: ${GATE_KEY_MODELS:?run.sh sets it}
+      # Short, so run.sh can watch the bootstrap undo a change to the key.
+      RECONCILE_INTERVAL_SECONDS: "5"
+    read_only: true
+    depends_on: [litellm]

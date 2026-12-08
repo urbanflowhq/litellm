@@ -1,0 +1,29 @@
+# The stack file has no secretsprovider or encryptedkey line yet. The deploy workflow's first run creates the stack
+# with the hub's Key Vault key and uploads this file with both lines added; commit that file (urbanflow/README.md).
+config:
+  litellm:resourceGroupName: uf-litellm-nonprod
+  litellm:owner: developers
+  litellm:costCenter: product
+  # The hub's vended identities for litellm/nonprod, as Azure returned them on 2026-12-08.
+  litellm:pullIdentityId: /subscriptions/ac3f1bda-582b-44ff-b4a6-bb87bf04bbb1/resourcegroups/uf-identities/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uf-litellm-nonprod-pull
+  litellm:appIdentityId: /subscriptions/ac3f1bda-582b-44ff-b4a6-bb87bf04bbb1/resourcegroups/uf-identities/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uf-litellm-nonprod-app
+  litellm:appIdentityClientId: c1a10e65-74a0-4d8c-94f4-ba0c31e412ff
+  # Clerk's production instance, the only one that exists. The operator chose on 2026-12-08 that nonprod trusts it.
+  litellm:clerkIssuer: https://clerk.urbanflow.co
+  # The URL clients call and send as the OAuth resource. Byte for byte: no trailing slash.
+  litellm:resourceUrl: https://litellm.urbanflow.co
+  # bound goes to true once the hub's DNS records exist and a run with bound false has issued the certificate.
+  litellm:customDomain:
+    host: litellm.urbanflow.co
+    bound: false
+  # Providers reached with a key. Each one named here must have its key set, or the deploy fails.
+  litellm:keyedProviders: [anthropic]
+  # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.
+  litellm:endUserBudget:
+    maxBudgetUsd: 25
+    duration: 30d
+    rpm: 30
+  # What all Clerk users together may spend per period, through the gate's key.
+  litellm:gateKeyBudget:
+    maxBudgetUsd: 300
+    duration: 30d

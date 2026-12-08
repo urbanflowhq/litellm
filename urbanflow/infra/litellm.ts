@@ -16,6 +16,13 @@ export const LITELLM_PORT = 4000;
 const CONFIG_DIR = "/etc/litellm";
 const DATABASE = "litellm";
 const DATABASE_ADMIN = "litellm";
+// The LiteLLM image's system CA bundle, which holds both roots Azure's Postgres certificates chain to.
+const SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
+const ADDRESS_SPACE = {
+  network: "10.10.0.0/24",
+  environment: "10.10.0.0/27",
+  database: "10.10.0.32/28",
+};
 
 export type LitellmConfig = {
   env: string;
@@ -49,6 +56,8 @@ export const names = (env: string) => {
     logs: `${base}-logs`,
     app: `${base}-api`,
     database: `${base}-pg`,
+    network: `${base}-vnet`,
+    databaseZone: `${base}-pg.private.postgres.database.azure.com`,
     foundry: `${base}-ai`,
   };
 };
@@ -80,10 +89,55 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
     adminUserEnabled: false,
   });
 
+  const network = new azure.network.VirtualNetwork("network", {
+    ...common,
+    virtualNetworkName: n.network,
+    addressSpace: { addressPrefixes: [ADDRESS_SPACE.network] },
+  });
+  const environmentSubnet = new azure.network.Subnet("environment-subnet", {
+    resourceGroupName: cfg.resourceGroupName,
+    virtualNetworkName: network.name,
+    subnetName: "environment",
+    addressPrefix: ADDRESS_SPACE.environment,
+    delegations: [{ name: "container-apps", serviceName: "Microsoft.App/environments" }],
+  });
+  // Azure refuses concurrent subnet writes on one network, so the second subnet waits for the first.
+  const databaseSubnet = new azure.network.Subnet(
+    "database-subnet",
+    {
+      resourceGroupName: cfg.resourceGroupName,
+      virtualNetworkName: network.name,
+      subnetName: "database",
+      addressPrefix: ADDRESS_SPACE.database,
+      delegations: [{ name: "postgres", serviceName: "Microsoft.DBforPostgreSQL/flexibleServers" }],
+      // Postgres adds this endpoint for its WAL uploads when the server is created. Declared so a later update of the
+      // subnet does not remove it.
+      serviceEndpoints: [{ service: "Microsoft.Storage" }],
+    },
+    { dependsOn: [environmentSubnet] },
+  );
+  const databaseZone = new azure.privatedns.PrivateZone("database-zone", {
+    resourceGroupName: cfg.resourceGroupName,
+    privateZoneName: n.databaseZone,
+    location: "global",
+    tags,
+  });
+  const databaseZoneLink = new azure.privatedns.VirtualNetworkLink("database-zone-link", {
+    resourceGroupName: cfg.resourceGroupName,
+    privateZoneName: databaseZone.name,
+    virtualNetworkLinkName: n.network,
+    location: "global",
+    virtualNetwork: { id: network.id },
+    registrationEnabled: false,
+    tags,
+  });
+
   const environment = new azure.app.ManagedEnvironment("env", {
     ...common,
     environmentName: n.environment,
     workloadProfiles: [{ name: "Consumption", workloadProfileType: "Consumption" }],
+    // Not internal: the gate's ingress stays on the environment's public address.
+    vnetConfiguration: { infrastructureSubnetId: environmentSubnet.id, internal: false },
     appLogsConfiguration: {
       destination: "log-analytics",
       logAnalyticsConfiguration: { customerId: logs.customerId, sharedKey: pulumi.secret(logsKey) },
@@ -91,29 +145,35 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
   });
 
   const databasePassword = secret("database-password");
-  const database = new azure.dbforpostgresql.Server("database", {
-    ...common,
-    serverName: n.database,
-    version: "16",
-    sku: { name: "Standard_B1ms", tier: "Burstable" },
-    storage: { storageSizeGB: 32 },
-    backup: { backupRetentionDays: 7, geoRedundantBackup: "Disabled" },
-    highAvailability: { mode: "Disabled" },
-    administratorLogin: DATABASE_ADMIN,
-    administratorLoginPassword: databasePassword,
-    authConfig: { passwordAuth: "Enabled", activeDirectoryAuth: "Disabled" },
-    network: { publicNetworkAccess: "Enabled" },
+  const database = new azure.dbforpostgresql.Server(
+    "database",
+    {
+      ...common,
+      serverName: n.database,
+      version: "16",
+      sku: { name: "Standard_B1ms", tier: "Burstable" },
+      storage: { storageSizeGB: 32 },
+      backup: { backupRetentionDays: 7, geoRedundantBackup: "Disabled" },
+      highAvailability: { mode: "Disabled" },
+      administratorLogin: DATABASE_ADMIN,
+      administratorLoginPassword: databasePassword,
+      authConfig: { passwordAuth: "Enabled", activeDirectoryAuth: "Disabled" },
+      network: {
+        delegatedSubnetResourceId: databaseSubnet.id,
+        privateDnsZoneArmResourceId: databaseZone.id,
+        publicNetworkAccess: "Disabled",
+      },
+    },
+    { dependsOn: [databaseZoneLink] },
+  );
+  const litellmDatabase = new azure.dbforpostgresql.Database("litellm", {
+    resourceGroupName: cfg.resourceGroupName,
+    serverName: database.name,
+    databaseName: DATABASE,
   });
-  const databaseArgs = { resourceGroupName: cfg.resourceGroupName, serverName: database.name };
-  const litellmDatabase = new azure.dbforpostgresql.Database("litellm", { ...databaseArgs, databaseName: DATABASE });
-  // The 0.0.0.0 rule is Azure's "allow Azure services": the consumption environment has no fixed outbound address.
-  const firewall = new azure.dbforpostgresql.FirewallRule("azure-services", {
-    ...databaseArgs,
-    firewallRuleName: "AllowAllAzureServices",
-    startIpAddress: "0.0.0.0",
-    endIpAddress: "0.0.0.0",
-  });
-  const databaseUrl = pulumi.interpolate`postgresql://${DATABASE_ADMIN}:${databasePassword}@${database.fullyQualifiedDomainName}:5432/${DATABASE}?sslmode=require`;
+  // sslrootcert, not sslmode alone: without it LiteLLM takes its migration lock over a connection that checks no
+  // certificate.
+  const databaseUrl = pulumi.interpolate`postgresql://${DATABASE_ADMIN}:${databasePassword}@${database.fullyQualifiedDomainName}:5432/${DATABASE}?sslmode=verify-full&sslrootcert=${SYSTEM_CA_BUNDLE}`;
 
   const foundry = new azure.cognitiveservices.Account("foundry", {
     ...common,
@@ -294,7 +354,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
         scale: { minReplicas: cfg.minReplicas, maxReplicas: 1 },
       },
     },
-    { dependsOn: [litellmDatabase, firewall, ...deployments] },
+    { dependsOn: [litellmDatabase, ...deployments] },
   );
 
   const addedCert = certificate && !domain?.bound ? certificate(app) : undefined;

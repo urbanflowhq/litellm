@@ -22,6 +22,8 @@ beforeAll(async () => {
           state.fullyQualifiedDomainName = "uf-litellm-nonprod-pg.postgres.database.azure.com";
         }
         if (args.type === "azure-native:cognitiveservices:Account") state.name = args.inputs.accountName;
+        if (args.type === "azure-native:network:VirtualNetwork") state.name = args.inputs.virtualNetworkName;
+        if (args.type === "azure-native:privatedns:PrivateZone") state.name = args.inputs.privateZoneName;
         if (args.type === "azure-native:app:ManagedEnvironment") {
           state.name = args.inputs.environmentName;
           state.defaultDomain = "proud-sea-1234.southeastasia.azurecontainerapps.io";
@@ -366,6 +368,102 @@ describe("LiteLLM's config file", () => {
   });
 });
 
+// Requirements from https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks (updated
+// 2026-05-19) and https://learn.microsoft.com/en-us/azure/postgresql/network/concepts-networking-private (updated
+// 2026-09-06).
+const CONTAINER_APPS_RESERVED = [
+  "169.254.0.0/16",
+  "172.30.0.0/16",
+  "172.31.0.0/16",
+  "192.0.2.0/24",
+  "100.100.0.0/17",
+  "100.100.128.0/19",
+  "100.100.160.0/19",
+  "100.100.192.0/19",
+];
+const range = (cidr: string) => {
+  const [address = "", bits = ""] = cidr.split("/");
+  const start = address.split(".").reduce((sum, octet) => sum * 256 + Number(octet), 0);
+  return { start, end: start + 2 ** (32 - Number(bits)) - 1, bits: Number(bits) };
+};
+const overlaps = (a: string, b: string) => range(a).start <= range(b).end && range(b).start <= range(a).end;
+const within = (inner: string, outer: string) =>
+  range(outer).start <= range(inner).start && range(inner).end <= range(outer).end;
+
+describe("the private network", () => {
+  type Subnet = { virtualNetworkName: string; addressPrefix: string; delegations: { serviceName: string }[] };
+  const network = async () => {
+    const deployed = await deploy();
+    const subnets = deployed.all.filter((resource) => resource.type === "azure-native:network:Subnet");
+    const delegatedTo = async (service: string) => {
+      const resolved = await Promise.all(
+        subnets.map(async (resource) => ({ id: `${resource.name}-id`, ...(await resolve<Subnet>(resource.inputs)) })),
+      );
+      const matches = resolved.filter((subnet) => subnet.delegations.some((each) => each.serviceName === service));
+      expect(matches, service).toHaveLength(1);
+      return matches[0] as (typeof matches)[number];
+    };
+    const vnet = await resolve<{
+      virtualNetworkName: string;
+      location: string;
+      addressSpace: { addressPrefixes: string[] };
+    }>(deployed.only("azure-native:network:VirtualNetwork"));
+    return { ...deployed, vnet, delegatedTo };
+  };
+
+  it("puts Postgres in its own delegated subnet with no public endpoint and no firewall rule", async () => {
+    const { only, all, delegatedTo, vnet } = await network();
+    const subnet = await delegatedTo("Microsoft.DBforPostgreSQL/flexibleServers");
+    expect(subnet.virtualNetworkName).toBe(vnet.virtualNetworkName);
+    const server = await resolve<{ location: string; network: Record<string, string> }>(
+      only("azure-native:dbforpostgresql:Server"),
+    );
+    expect(server.network).toEqual({
+      delegatedSubnetResourceId: subnet.id,
+      privateDnsZoneArmResourceId: "database-zone-id",
+      publicNetworkAccess: "Disabled",
+    });
+    expect(all.map((resource) => resource.type)).not.toContain("azure-native:dbforpostgresql:FirewallRule");
+    expect(server.location).toBe(vnet.location);
+  });
+
+  it("resolves the server's name to its private address inside the network", async () => {
+    const { only } = await network();
+    const zone = await resolve<{ privateZoneName: string }>(only("azure-native:privatedns:PrivateZone"));
+    expect(zone.privateZoneName).toMatch(/\.private\.postgres\.database\.azure\.com$/);
+    const link = await resolve<{ privateZoneName: string; virtualNetwork: { id: string } }>(
+      only("azure-native:privatedns:VirtualNetworkLink"),
+    );
+    expect(link.privateZoneName).toBe(zone.privateZoneName);
+    expect(link.virtualNetwork.id).toBe("network-id");
+  });
+
+  it("runs the app's environment in the network with workload profiles, keeping its ingress public", async () => {
+    const { only, delegatedTo } = await network();
+    const subnet = await delegatedTo("Microsoft.App/environments");
+    const environment = await resolve<{
+      location: string;
+      vnetConfiguration: { infrastructureSubnetId: string; internal: boolean };
+      workloadProfiles: { workloadProfileType: string }[];
+    }>(only("azure-native:app:ManagedEnvironment"));
+    expect(environment.vnetConfiguration).toEqual({ infrastructureSubnetId: subnet.id, internal: false });
+    expect(environment.workloadProfiles.map((profile) => profile.workloadProfileType)).toContain("Consumption");
+    expect((await app()).configuration.ingress.external).toBe(true);
+  });
+
+  it("sizes each subnet to Azure's minimum or larger, inside the network, apart from each other and reserved ranges", async () => {
+    const { vnet, delegatedTo } = await network();
+    const environment = await delegatedTo("Microsoft.App/environments");
+    const database = await delegatedTo("Microsoft.DBforPostgreSQL/flexibleServers");
+    expect(range(environment.addressPrefix).bits).toBeLessThanOrEqual(27);
+    expect(range(database.addressPrefix).bits).toBeLessThanOrEqual(28);
+    const [space = ""] = vnet.addressSpace.addressPrefixes;
+    for (const subnet of [environment, database]) expect(within(subnet.addressPrefix, space)).toBe(true);
+    expect(overlaps(environment.addressPrefix, database.addressPrefix)).toBe(false);
+    expect(CONTAINER_APPS_RESERVED.filter((reserved) => overlaps(space, reserved))).toEqual([]);
+  });
+});
+
 describe("the resources around the app", () => {
   it("keep local credentials off, as the hub's deny policies require", async () => {
     const { only } = await deploy();
@@ -388,15 +486,12 @@ describe("the resources around the app", () => {
     expect(skus.map((each) => each.sku.name)).toEqual(FOUNDRY_MODELS.map(() => "GlobalStandard"));
   });
 
-  it("run a burstable Postgres that only Azure services can reach, and hand LiteLLM its URL over TLS", async () => {
+  it("run a burstable Postgres and hand LiteLLM a URL that verifies the server's certificate and host name", async () => {
     const deployed = await deploy();
-    const { only } = deployed;
-    const server = await resolve<{ sku: unknown; authConfig: unknown }>(only("azure-native:dbforpostgresql:Server"));
+    const server = await resolve<{ sku: unknown }>(deployed.only("azure-native:dbforpostgresql:Server"));
     expect(server.sku).toEqual({ name: "Standard_B1ms", tier: "Burstable" });
-    const rule = only("azure-native:dbforpostgresql:FirewallRule");
-    expect([rule.startIpAddress, rule.endIpAddress]).toEqual(["0.0.0.0", "0.0.0.0"]);
     expect(secretValue(await appOf(deployed), "database-url")).toBe(
-      "postgresql://litellm:generated-database-password@uf-litellm-nonprod-pg.postgres.database.azure.com:5432/litellm?sslmode=require",
+      "postgresql://litellm:generated-database-password@uf-litellm-nonprod-pg.postgres.database.azure.com:5432/litellm?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
     );
   });
 

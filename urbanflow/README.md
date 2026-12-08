@@ -8,11 +8,21 @@ Everything lives in the resource group `uf-litellm-nonprod`, which the hub (`urb
 
 One Container App, `uf-litellm-nonprod-api`, runs three containers in each replica, and clients reach it at `https://litellm.urbanflow.co`. `gate` is built from `clerk-gate/`, and it is the only container that ingress reaches. `bootstrap` runs the same image with another command, has no port, and is the only container besides LiteLLM that holds the master key. `litellm` is the published LiteLLM image pinned by digest in `infra/image.ts`, and it listens on port 4000, which ingress never publishes. The gate reaches it over the replica's loopback interface. The app scales to zero when idle and never past one replica. The first request after an idle period waits for LiteLLM to start, which took 30 seconds on a workstation and will take longer on Azure because the image is pulled first. Set `litellm:minReplicas` to 1 to keep it warm.
 
-LiteLLM keeps its spend logs and end-user budgets in a Burstable B1ms Postgres Flexible Server in southeastasia, with a password that Pulumi generates. It calls an Azure AI Foundry account in eastus2 as the hub's `uf-litellm-nonprod-app` identity, with no key. `infra/models.ts` lists the Foundry deployments, which are `gpt-6-luna`, `gpt-6.1-sol`, and `deepseek-v4-flash`. All three are sold by Azure, so the startup credits pay for them. Claude on Foundry is billed through the Marketplace and is not covered, so Claude is offered only with an Anthropic key.
+LiteLLM keeps its spend logs and end-user budgets in a Burstable B1ms Postgres Flexible Server in southeastasia, with a password that Pulumi generates. The server has no public endpoint, and the app reaches it over a private network. It calls an Azure AI Foundry account in eastus2 as the hub's `uf-litellm-nonprod-app` identity, with no key. `infra/models.ts` lists the Foundry deployments, which are `gpt-6-luna`, `gpt-6.1-sol`, and `deepseek-v4-flash`. All three are sold by Azure, so the startup credits pay for them. Claude on Foundry is billed through the Marketplace and is not covered, so Claude is offered only with an Anthropic key.
 
 To offer Claude, add `ANTHROPIC_API_KEY` as a secret of the `nonprod` GitHub environment and add `anthropic` to `litellm:keyedProviders` in the stack file. The next deploy offers `claude-sonnet-5-5` and `claude-haiku-5-5`. A provider named in `keyedProviders` without its key fails the deploy, so a lost secret never silently removes models that clients use.
 
 Every model is listed by name, spelled as LiteLLM's cost map spells it, because LiteLLM writes no spend for a model it cannot price. LiteLLM also refuses any model it has no price for (`block_requests_for_models_without_pricing`) and refuses a request when it cannot read back the current spend (`fail_closed_budget_enforcement`).
+
+## Network
+
+The virtual network `uf-litellm-nonprod-vnet` in southeastasia holds 10.10.0.0/24 and two subnets. The `environment` subnet, 10.10.0.0/27, is delegated to `Microsoft.App/environments` and holds the Container Apps environment, which runs the Consumption workload profile. The `database` subnet, 10.10.0.32/28, is delegated to `Microsoft.DBforPostgreSQL/flexibleServers` and holds the Postgres server, which has public access disabled and no firewall rule. The private DNS zone `uf-litellm-nonprod-pg.private.postgres.database.azure.com` is linked to the network, so the server's name resolves to its private address from inside it. The rest of the /24 is free.
+
+Both subnets are the smallest Azure allows, and neither can grow once something runs in it. Microsoft Learn's [Container Apps virtual network page](https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks) (updated 2026-05-19) asks a workload profiles environment for a /27 delegated to `Microsoft.App/environments`, where a consumption-only environment needs an undelegated /23. A /27 holds 90 Consumption replicas, and the app runs one. The page also says that an external environment receives its inbound traffic on the infrastructure's public IP rather than through the subnet, so the environment is not internal and the gate keeps its public address. The [Postgres private access page](https://learn.microsoft.com/en-us/azure/postgresql/network/concepts-networking-private) (updated 2026-09-06) asks for a /28 and a zone name that ends in `.postgres.database.azure.com`.
+
+Azure puts the environment's load balancer and two static public IPs, one for ingress and one for egress, in a resource group of its own whose name starts with `ME_`. They are billed outside `uf-litellm-nonprod`, so the hub's budget for that group does not count them. Azure copies the environment's tags onto them.
+
+LiteLLM connects with `sslmode=verify-full` and names the image's CA bundle as `sslrootcert`. The bundle holds DigiCert Global Root G2 and Microsoft RSA Root CA 2017, the roots that the [TLS page](https://learn.microsoft.com/en-us/azure/postgresql/security/security-tls) (updated 2026-07-16) names. With `sslmode` alone, LiteLLM takes its migration lock over a connection that checks no certificate. The host is the server's own name, `uf-litellm-nonprod-pg.postgres.database.azure.com`, which the certificate covers and which resolves through the private zone.
 
 ## What the gate checks
 
@@ -84,7 +94,7 @@ Pull requests run the checks only. To preview a change against Azure, run the wo
 
 ## Open operator decisions
 
-These are not part of this deployment yet. The Postgres server takes connections from any Azure service over its public endpoint, and LiteLLM signs in as the server's admin with a password. Private networking, a non-admin role, and Entra sign-in, which the fork supports as `AZURE_POSTGRESQL_AUTH`, wait for an operator decision. So do pinning the accepted OAuth applications and a `minReplicas` above zero.
+These are not part of this deployment yet. LiteLLM signs in to Postgres as the server's admin with a password. A non-admin role and Entra sign-in, which the fork supports as `AZURE_POSTGRESQL_AUTH`, wait for an operator decision. So do pinning the accepted OAuth applications and a `minReplicas` above zero.
 
 ## Checking a change locally
 

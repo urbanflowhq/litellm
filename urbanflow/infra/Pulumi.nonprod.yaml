@@ -25,7 +25,7 @@ config:
       host: litellm-admin.urbanflow.co
       bound: true
   # Providers reached with a key. Each one named here must have its key set, or the deploy fails.
-  litellm:keyedProviders: [anthropic, openai]
+  litellm:keyedProviders: [anthropic, openai, gemini]
   # What one Clerk user may spend per period, and their requests per minute. Applied by LiteLLM to every end user.
   litellm:endUserBudget:
     maxBudgetUsd: 25

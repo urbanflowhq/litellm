@@ -43,7 +43,9 @@ describe("the stack config", () => {
   });
 
   it("fails when a configured provider's key is missing, instead of dropping its models", () => {
-    expect(() => parse({ keyedProviders: ["anthropic"] })).toThrow(/anthropic is in keyedProviders/);
+    expect(() => parse({ keyedProviders: ["anthropic"] })).toThrow(
+      /add the secret ANTHROPIC_API_KEY to the nonprod environment of this GitHub repository/i,
+    );
     const fromEnv = parse({ keyedProviders: ["anthropic"] }, { IMAGE_DIGEST: DIGEST, ANTHROPIC_API_KEY: "k" });
     expect(fromEnv.cfg.keyedProviders.map((provider) => provider.name)).toEqual(["anthropic"]);
     expect(parse().cfg.keyedProviders).toEqual([]);

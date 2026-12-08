@@ -61,7 +61,11 @@ export function parseStack(
     // encrypt with the stack's key, a GitHub environment secret the deploy workflow passes in by env name.
     const key = read.getSecret(provider.config) ?? (env[provider.env] || undefined);
     if (key === undefined)
-      throw new Error(`${name} is in keyedProviders, but neither ${provider.env} nor config ${provider.config} is set`);
+      throw new Error(
+        `${name} is in litellm:keyedProviders, but its key is missing. Add the secret ${provider.env} to the ` +
+          `${stack} environment of this GitHub repository (Settings, Environments, ${stack}), then run the deploy ` +
+          `again. To stop serving ${name} instead, remove it from litellm:keyedProviders in Pulumi.${stack}.yaml.`,
+      );
     return { ...provider, key };
   });
 

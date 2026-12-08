@@ -2,6 +2,7 @@ import * as azure from "@pulumi/azure-native";
 import * as pulumi from "@pulumi/pulumi";
 import * as random from "@pulumi/random";
 import type { EndUserBudget, GateKeyLimits } from "../clerk-gate/src/config.ts";
+import { type AuthSpec, adminGate, authSpec, FIC_SECRET } from "./admin-auth.ts";
 import { LITELLM_IMAGE } from "./image.ts";
 import { litellmConfig, modelNames } from "./litellm-config.ts";
 import { FOUNDRY_MODELS, type KeyedProvider } from "./models.ts";
@@ -53,6 +54,17 @@ export type LitellmConfig = {
   /** Providers whose key is set, each with the key. */
   keyedProviders: readonly (KeyedProvider & { key: pulumi.Input<string> })[];
   minReplicas: number;
+  /** LiteLLM's admin UI, served by a second app behind Easy Auth. From the hub's vending outputs and the directory. */
+  admin?: AdminConfig | undefined;
+};
+
+export type AdminConfig = {
+  tenantId: string;
+  /** The hub's web sign-in app for this deployment, whose federated credential trusts the app identity. */
+  signInClientId: string;
+  /** The Entra group whose members may use the dashboard. */
+  groupId: string;
+  domain?: { host: string; bound: boolean } | undefined;
 };
 
 export const names = (env: string) => {
@@ -64,6 +76,7 @@ export const names = (env: string) => {
     environment: `${regional}-env`,
     logs: `${base}-logs`,
     app: `${regional}-api`,
+    admin: `${regional}-admin`,
     database: `${regional}-pg`,
     network: `${regional}-vnet`,
     databaseZone: `${base}-pg.private.postgres.database.azure.com`,
@@ -75,7 +88,39 @@ export const names = (env: string) => {
 const secret = (name: string, opts?: pulumi.CustomResourceOptions) =>
   new random.RandomPassword(name, { length: 48, special: false }, opts).result;
 
-export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined) {
+/** A managed certificate for `host`. It needs the host on an app first, and binding needs the certificate: one run
+ *  adds the host unbound and creates this after the app, and a later run with `bound` binds it. */
+const managedCertificate =
+  (
+    name: string,
+    common: { resourceGroupName: string; location: string },
+    environment: azure.app.ManagedEnvironment,
+    host: string,
+  ) =>
+  (app: azure.app.ContainerApp | undefined) =>
+    new azure.app.ManagedCertificate(
+      name,
+      {
+        ...common,
+        environmentName: environment.name,
+        managedCertificateName: host.replaceAll(".", "-"),
+        properties: { subjectName: host, domainControlValidation: "CNAME" },
+      },
+      app === undefined ? {} : { dependsOn: [app] },
+    );
+
+const customDomains = (domain: { host: string } | undefined, bound: azure.app.ManagedCertificate | undefined) =>
+  domain === undefined
+    ? {}
+    : {
+        customDomains: [
+          bound
+            ? { name: domain.host, bindingType: "SniEnabled", certificateId: bound.id }
+            : { name: domain.host, bindingType: "Disabled" },
+        ],
+      };
+
+export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined, liveAdminAuth?: AuthSpec) {
   const n = names(cfg.env);
   const tags = { app: APP, env: cfg.env, owner: cfg.owner, "cost-center": cfg.costCenter, "managed-by": APP };
   const common = { resourceGroupName: cfg.resourceGroupName, location: LOCATION, tags };
@@ -214,8 +259,9 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
 
   // The app's default host name, known before the app exists, for the hub's CNAME record.
   const appFqdn = pulumi.interpolate`${n.app}.${environment.defaultDomain}`;
-  const base = { registry, environment, database, foundry, appFqdn };
-  if (gateDigest === undefined) return { ...base, app: undefined, certificate: undefined };
+  const adminFqdn = pulumi.interpolate`${n.admin}.${environment.defaultDomain}`;
+  const base = { registry, environment, database, foundry, appFqdn, adminFqdn };
+  if (gateDigest === undefined) return { ...base, app: undefined, certificate: undefined, admin: undefined };
 
   const masterKey = pulumi.interpolate`sk-${secret("master-key")}`;
   // Protected: LiteLLM encrypts stored credentials with the salt key, and a new one makes them unreadable.
@@ -229,23 +275,16 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
   const litellmUrl = `http://localhost:${LITELLM_PORT}`;
 
   const domain = cfg.customDomain;
-  // A managed certificate needs the host name on the app first, and binding needs the certificate: one run adds the
-  // host unbound, and a later run with customDomain.bound binds it.
-  const certificate =
-    domain === undefined
-      ? undefined
-      : (app: azure.app.ContainerApp | undefined) =>
-          new azure.app.ManagedCertificate(
-            "domain",
-            {
-              ...common,
-              environmentName: environment.name,
-              managedCertificateName: domain.host.replaceAll(".", "-"),
-              properties: { subjectName: domain.host, domainControlValidation: "CNAME" },
-            },
-            app === undefined ? {} : { dependsOn: [app] },
-          );
+  const certificate = domain === undefined ? undefined : managedCertificate("domain", common, environment, domain.host);
   const boundCert = domain?.bound && certificate ? certificate(undefined) : undefined;
+  const admin = cfg.admin;
+  const uiPassword = admin === undefined ? undefined : secret("ui-password");
+  const adminUrl =
+    admin === undefined
+      ? undefined
+      : admin.domain?.bound
+        ? pulumi.output(`https://${admin.domain.host}`)
+        : pulumi.interpolate`https://${adminFqdn}`;
 
   const gateImage = pulumi.interpolate`${registry.loginServer}/${GATE_REPOSITORY}@${gateDigest}`;
   const app = new azure.app.ContainerApp(
@@ -264,15 +303,12 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
           allowInsecure: false,
           targetPort: GATE_PORT,
           transport: "auto",
-          ...(domain === undefined
+          ...customDomains(domain, boundCert),
+          // LiteLLM's port, inside the environment only, for the admin app. Plain TCP: it never leaves the
+          // environment, and every LiteLLM route on it still needs a key or the UI login.
+          ...(admin === undefined
             ? {}
-            : {
-                customDomains: [
-                  boundCert
-                    ? { name: domain.host, bindingType: "SniEnabled", certificateId: boundCert.id }
-                    : { name: domain.host, bindingType: "Disabled" },
-                ],
-              }),
+            : { additionalPortMappings: [{ external: false, targetPort: LITELLM_PORT, exposedPort: LITELLM_PORT }] }),
         },
         registries: [{ server: registry.loginServer, identity: cfg.pullIdentityId }],
         secrets: [
@@ -283,6 +319,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
           // Not a secret: Container Apps mounts files from secrets only.
           { name: "litellm-config", value: JSON.stringify(config, null, 2) },
           ...cfg.keyedProviders.map((provider) => ({ name: provider.secret, value: pulumi.secret(provider.key) })),
+          ...(uiPassword === undefined ? [] : [{ name: "ui-password", value: uiPassword }]),
         ],
       },
       template: {
@@ -346,7 +383,14 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
               // Selects the hub's app identity for Foundry calls: the replica carries the pull identity too.
               { name: "AZURE_CLIENT_ID", value: cfg.appIdentityClientId },
               { name: "NO_DOCS", value: "True" },
-              { name: "DISABLE_ADMIN_UI", value: "True" },
+              // The UI is reached only through the admin app; the gate forwards none of its routes.
+              ...(admin === undefined || uiPassword === undefined || adminUrl === undefined
+                ? [{ name: "DISABLE_ADMIN_UI", value: "True" }]
+                : [
+                    { name: "UI_USERNAME", value: "admin" },
+                    { name: "UI_PASSWORD", secretRef: "ui-password" },
+                    { name: "PROXY_BASE_URL", value: adminUrl },
+                  ]),
               ...cfg.keyedProviders.map((provider) => ({ name: provider.env, secretRef: provider.secret })),
             ],
             probes: [
@@ -369,6 +413,88 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
   );
 
   const addedCert = certificate && !domain?.bound ? certificate(app) : undefined;
+  const served = { ...base, app, certificate: boundCert ?? addedCert };
+  if (admin === undefined) return { ...served, admin: undefined };
 
-  return { ...base, app, certificate: boundCert ?? addedCert };
+  const expected = { tenantId: admin.tenantId, signInClientId: admin.signInClientId };
+  const planned = authSpec(expected);
+  const decision = adminGate({ planned, live: liveAdminAuth, expected });
+  if (!decision.forward)
+    pulumi.log.warn(`the admin proxy forwards nothing until its auth config is live: ${decision.reasons.join("; ")}`);
+  const adminDomain = admin.domain;
+  const adminCertificate =
+    adminDomain === undefined ? undefined : managedCertificate("admin-domain", common, environment, adminDomain.host);
+  const adminBoundCert = adminDomain?.bound && adminCertificate ? adminCertificate(undefined) : undefined;
+
+  const adminApp = new azure.app.ContainerApp(
+    "admin",
+    {
+      ...common,
+      containerAppName: n.admin,
+      environmentId: environment.id,
+      workloadProfileName: "Consumption",
+      identity: { type: "UserAssigned", userAssignedIdentities: [cfg.pullIdentityId, cfg.appIdentityId] },
+      configuration: {
+        activeRevisionsMode: "Single",
+        ingress: {
+          external: true,
+          allowInsecure: false,
+          targetPort: GATE_PORT,
+          transport: "auto",
+          ...customDomains(adminDomain, adminBoundCert),
+        },
+        registries: [{ server: registry.loginServer, identity: cfg.pullIdentityId }],
+        // Easy Auth reads the app identity's client ID from this secret and signs in with its federated credential.
+        secrets: [{ name: FIC_SECRET, value: cfg.appIdentityClientId }],
+      },
+      template: {
+        containers: [
+          {
+            name: "admin",
+            image: gateImage,
+            command: ["node", "dist/main.js", "admin"],
+            resources: { cpu: 0.25, memory: "0.5Gi" },
+            env: [
+              { name: "PORT", value: String(GATE_PORT) },
+              { name: "ADMIN_GROUP_ID", value: admin.groupId },
+              // The public ingress starts LiteLLM's app from zero; its internal port cannot.
+              { name: "WAKE_URL", value: pulumi.interpolate`https://${appFqdn}/healthz` },
+              ...(decision.forward ? [{ name: "LITELLM_URL", value: `http://${n.app}:${LITELLM_PORT}` }] : []),
+            ],
+            probes: [
+              { type: "Readiness", httpGet: { path: "/healthz", port: GATE_PORT }, periodSeconds: 10 },
+              { type: "Liveness", tcpSocket: { port: GATE_PORT }, periodSeconds: 30 },
+            ],
+          },
+        ],
+        scale: { minReplicas: 0, maxReplicas: 1 },
+      },
+    },
+    { dependsOn: [app] },
+  );
+  const adminAddedCert = adminCertificate && !adminDomain?.bound ? adminCertificate(adminApp) : undefined;
+
+  // Protected, so Pulumi refuses to delete or replace it: the proxy would otherwise forward without sign-in in front
+  // of it for as long as the replacement takes.
+  const adminAuth = new azure.app.ContainerAppsAuthConfig(
+    "admin-auth",
+    {
+      resourceGroupName: cfg.resourceGroupName,
+      containerAppName: adminApp.name,
+      authConfigName: "current",
+      ...planned,
+    },
+    { protect: true, deleteBeforeReplace: false },
+  );
+
+  return {
+    ...served,
+    admin: {
+      app: adminApp,
+      auth: adminAuth,
+      certificate: adminBoundCert ?? adminAddedCert,
+      url: adminUrl,
+      forwarding: decision.forward,
+    },
+  };
 }

@@ -71,4 +71,20 @@ describe("the stack config", () => {
   it("refuses the placeholder identity", () => {
     expect(() => parse({ appIdentityClientId: "00000000-0000-0000-0000-000000000000" })).toThrow(/real GUID/);
   });
+
+  it("reads the admin dashboard's IDs and refuses a fake one or a host shared with the gate", () => {
+    const admin = {
+      tenantId: "903986ee-4650-4045-b737-0e2cc71ecc96",
+      signInClientId: "5a5a5a5a-1b1b-4c4c-8d8d-9e9e9e9e9e9e",
+      groupId: "b67b6149-db58-4465-8bb6-46b2c221f445",
+      domain: { host: "litellm-admin.urbanflow.example", bound: false },
+    };
+    expect(parse().cfg.admin).toBeUndefined();
+    expect(parse({ admin }).cfg.admin).toEqual(admin);
+    expect(() => parse({ admin: { ...admin, groupId: "developers" } })).toThrow(/admin.groupId must be a real GUID/);
+    expect(() => parse({ admin: { ...admin, signInClientId: undefined } })).toThrow(/admin.signInClientId/);
+    expect(() => parse({ admin: { ...admin, domain: { host: "litellm.urbanflow.example", bound: false } } })).toThrow(
+      /must differ from customDomain/,
+    );
+  });
 });

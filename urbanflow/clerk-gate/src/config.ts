@@ -27,6 +27,21 @@ export type BootstrapConfig = {
   intervalMs: number;
 };
 
+export type AdminConfig = {
+  port: number;
+  /** LiteLLM's admin port inside the environment. Unset until Easy Auth is live on the app: the proxy then forwards
+   *  nothing. */
+  upstream: string | undefined;
+  /** A URL on LiteLLM's public ingress that starts its app from zero. */
+  wakeUrl: string;
+  /** The Entra group whose members may use the dashboard. */
+  groupId: string;
+  maxBodyBytes: number;
+  upstreamTimeoutMs: number;
+  wakeTimeoutMs: number;
+  wakePollMs: number;
+};
+
 type Env = Record<string, string | undefined>;
 
 const DEFAULTS: Env = {
@@ -35,6 +50,10 @@ const DEFAULTS: Env = {
   MAX_OUTPUT_TOKENS: "8192",
   MAX_IN_FLIGHT_PER_USER: "4",
   RECONCILE_INTERVAL_SECONDS: "300",
+  ADMIN_MAX_BODY_BYTES: String(10 * 1024 * 1024),
+  ADMIN_UPSTREAM_TIMEOUT_SECONDS: "120",
+  ADMIN_WAKE_TIMEOUT_SECONDS: "150",
+  ADMIN_WAKE_POLL_SECONDS: "3",
 };
 
 function reader(env: Env) {
@@ -120,7 +139,32 @@ function parseBootstrap(env: Env): BootstrapConfig {
   };
 }
 
-const PARSERS = { gate: parseGate, bootstrap: parseBootstrap };
+const GROUP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function parseAdmin(env: Env): AdminConfig {
+  const read = reader(env);
+  // The admin app is reached by every signed-in member of the tenant. LiteLLM's own login stays in front of its data.
+  if (env.LITELLM_MASTER_KEY !== undefined) throw new Error("LITELLM_MASTER_KEY must not reach the admin proxy");
+  const port = read.integer("PORT");
+  if (port > 65535) throw new Error(`PORT holds ${port}, not a port`);
+  const wakeUrl = read.text("WAKE_URL");
+  if (!URL.canParse(wakeUrl) || new URL(wakeUrl).protocol !== "https:")
+    throw new Error(`WAKE_URL holds ${JSON.stringify(wakeUrl)}, not an https URL`);
+  const groupId = read.text("ADMIN_GROUP_ID");
+  if (!GROUP_ID.test(groupId)) throw new Error(`ADMIN_GROUP_ID holds ${JSON.stringify(groupId)}, not an object ID`);
+  return {
+    port,
+    upstream: env.LITELLM_URL ? read.origin("LITELLM_URL") : undefined,
+    wakeUrl,
+    groupId,
+    maxBodyBytes: read.integer("ADMIN_MAX_BODY_BYTES"),
+    upstreamTimeoutMs: read.integer("ADMIN_UPSTREAM_TIMEOUT_SECONDS") * 1000,
+    wakeTimeoutMs: read.integer("ADMIN_WAKE_TIMEOUT_SECONDS") * 1000,
+    wakePollMs: read.integer("ADMIN_WAKE_POLL_SECONDS") * 1000,
+  };
+}
+
+const PARSERS = { gate: parseGate, bootstrap: parseBootstrap, admin: parseAdmin };
 export type Role = keyof typeof PARSERS;
 export const isRole = (value: string | undefined): value is Role =>
   value !== undefined && Object.hasOwn(PARSERS, value);

@@ -168,9 +168,13 @@ jobs:
           REGISTRY_ONLY: ${{ steps.image.outputs.registry-only }}
         run: |
           pulumi up --stack "$STACK" --yes --non-interactive --config "litellm:registryOnly=$REGISTRY_ONLY"
-          url=$(pulumi stack output --stack "$STACK" --json | jq -r '.appUrl // ""')
+          outputs=$(pulumi stack output --stack "$STACK" --json)
+          url=$(jq -r '.appUrl // ""' <<<"$outputs")
           echo "app-url=$url" >> "$GITHUB_OUTPUT"
           echo "app: $url" >> "$GITHUB_STEP_SUMMARY"
+          admin=$(jq -r '.adminUrl // ""' <<<"$outputs")
+          echo "admin-url=$admin" >> "$GITHUB_OUTPUT"
+          echo "admin: $admin (forwarding: $(jq -r '.adminForwarding // false' <<<"$outputs"))" >> "$GITHUB_STEP_SUMMARY"
       # From outside, with no token: the gate is up, inference needs a token and says where to get one, and no
       # management route exists.
       - name: the public surface is the gate's
@@ -192,3 +196,19 @@ jobs:
           expect 404 /key/generate -X POST
           expect 404 /ui/
           expect 404 /health/readiness
+      # From outside, with no session: Easy Auth sends every path to Microsoft sign-in, and a forged principal header
+      # changes nothing.
+      - name: the admin dashboard is behind sign-in
+        if: steps.up.outputs.admin-url != ''
+        env:
+          ADMIN_URL: ${{ steps.up.outputs.admin-url }}
+        run: |
+          forged=$(printf '{"claims":[{"typ":"groups","val":"b67b6149-db58-4465-8bb6-46b2c221f445"}]}' | base64 -w0)
+          for path in / /ui/ /key/generate /healthz; do
+            location=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --retry 12 --retry-delay 10 --retry-all-errors \
+              --max-time 240 -H "x-ms-client-principal: $forged" "$ADMIN_URL$path")
+            case "$location" in
+              "302 https://login.microsoftonline.com/"*|"401 "*) echo "$path -> $location" ;;
+              *) echo "::error::$path answered $location, not a sign-in redirect"; exit 1 ;;
+            esac
+          done

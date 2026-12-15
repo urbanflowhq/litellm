@@ -1,5 +1,5 @@
 /** The budget row every end user without one of their own is held to. LiteLLM's config names it by ID. */
-export type EndUserBudget = { id: string; maxBudgetUsd: number; duration: string; rpm: number };
+export type EndUserBudget = { id: string; maxBudgetUsd: number | "unlimited"; duration: string; rpm: number };
 
 /** The ceiling on the gate's own key, which all end users' spend counts against together. */
 export type GateKeyLimits = { maxBudgetUsd: number; duration: string; models: readonly string[] };
@@ -117,13 +117,14 @@ function parseGate(env: Env): GateConfig {
 
 function parseBootstrap(env: Env): BootstrapConfig {
   const read = reader(env);
+  const endUserBudgetUsd = read.text("END_USER_BUDGET_USD");
   return {
     upstream: read.origin("LITELLM_URL"),
     upstreamKey: read.text("LITELLM_KEY"),
     masterKey: read.text("LITELLM_MASTER_KEY"),
     budget: {
       id: read.text("END_USER_BUDGET_ID"),
-      maxBudgetUsd: read.amount("END_USER_BUDGET_USD"),
+      maxBudgetUsd: endUserBudgetUsd === "unlimited" ? endUserBudgetUsd : read.amount("END_USER_BUDGET_USD"),
       duration: read.text("END_USER_BUDGET_DURATION"),
       rpm: read.integer("END_USER_RPM"),
     },

@@ -142,6 +142,23 @@ describe("reconcile", () => {
     expect(litellm.budgets.get("clerk-end-user")?.budget_duration).toBe("30d");
   });
 
+  it("clears the individual spend cap and raises the shared cap in place", async () => {
+    const litellm = fakeLitellm();
+    await reconcile(config, litellm.admin);
+    const budgetBefore = { ...litellm.budgets.get(config.budget.id) };
+    const keyBefore = { ...litellm.keys.get(hashOf(GATE_KEY)) };
+    const newConfig: BootstrapConfig = {
+      ...config,
+      budget: { ...config.budget, maxBudgetUsd: "unlimited" },
+      gateKey: { ...config.gateKey, maxBudgetUsd: 1000 },
+    };
+
+    await reconcile(newConfig, litellm.admin);
+    expect(litellm.budgets.get(config.budget.id)).toEqual({ ...budgetBefore, max_budget: null });
+    expect(litellm.keys.get(hashOf(GATE_KEY))).toEqual({ ...keyBefore, max_budget: 1000 });
+    expect(await reconcile(newConfig, litellm.admin)).toEqual([]);
+  });
+
   it("creates a rotated key beside the old one, which a live revision may still use, and deletes nothing", async () => {
     const litellm = fakeLitellm();
     await reconcile({ ...config, upstreamKey: "sk-the-old-key" }, litellm.admin);

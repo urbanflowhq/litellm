@@ -182,6 +182,27 @@ check "user_carol over budget" "$last" 422
 check "user_dave still served" \
   "$(post user_dave /v1/chat/completions "{\"model\":\"mock\",$MESSAGES}" -o /dev/null -w '%{http_code}')" 200
 
+echo; echo "== removing the individual cap lets the same user make requests again"
+budget_lookup="{\"budgets\":[\"$END_USER_BUDGET_ID\"]}"
+budget_before=$(admin /budget/info "$budget_lookup")
+export END_USER_BUDGET_USD=unlimited
+compose up --detach --no-deps bootstrap
+for _ in $(seq 15); do
+  budget_after=$(admin /budget/info "$budget_lookup")
+  [ "$(echo "$budget_after" | json 'd[0]?.max_budget === null')" = true ] && break
+  read -r -t 1 < <(tail -f /dev/null) || true
+done
+check "individual spend cap removed" "$(echo "$budget_after" | json 'd[0].max_budget')" null
+check "individual rate limit preserved" "$(echo "$budget_after" | json 'd[0].rpm_limit')" "$END_USER_RPM"
+check "individual budget reset clock preserved" "$(echo "$budget_after" | json 'd[0].budget_reset_at')" \
+  "$(echo "$budget_before" | json 'd[0].budget_reset_at')"
+for _ in $(seq 40); do
+  last=$(post user_carol /v1/chat/completions "{\"model\":\"mock\",$MESSAGES}" -o /dev/null -w '%{http_code}')
+  [ "$last" = 200 ] && break
+  read -r -t 2 < <(tail -f /dev/null) || true
+done
+check "user_carol served after clearing the cap" "$last" 200
+
 echo; echo "== the gate's key, read back through the bootstrap container"
 key=$(admin "/key/info?key=$HASH")
 echo "$key" | json 'd.info' | node -e 'const i=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(JSON.stringify({key_alias:i.key_alias, allowed_routes:i.allowed_routes, max_budget:i.max_budget, budget_duration:i.budget_duration, models:i.models, spend:i.spend}))' 2>/dev/null \

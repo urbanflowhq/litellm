@@ -39,7 +39,7 @@ function drift(row: Row, wanted: Row): Row {
 
 async function reconcileBudget(config: BootstrapConfig, admin: Admin): Promise<string[]> {
   const wanted = {
-    max_budget: config.budget.maxBudgetUsd,
+    max_budget: config.budget.maxBudgetUsd === "unlimited" ? null : config.budget.maxBudgetUsd,
     budget_duration: config.budget.duration,
     rpm_limit: config.budget.rpm,
   };

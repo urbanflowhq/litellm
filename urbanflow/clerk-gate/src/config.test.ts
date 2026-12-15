@@ -82,6 +82,14 @@ describe("the bootstrap container's config", () => {
     expect(() => parseConfig("bootstrap", { ...bootstrapEnv, GATE_KEY_MODELS: " , " })).toThrow(/GATE_KEY_MODELS/);
   });
 
+  it("accepts unlimited for the individual spend cap and requires a numeric shared cap", () => {
+    const config = parseConfig("bootstrap", { ...bootstrapEnv, END_USER_BUDGET_USD: "unlimited" });
+    expect(config.budget.maxBudgetUsd).toBe("unlimited");
+    expect(() => parseConfig("bootstrap", { ...bootstrapEnv, GATE_KEY_BUDGET_USD: "unlimited" })).toThrow(
+      /GATE_KEY_BUDGET_USD/,
+    );
+  });
+
   for (const name of ["LITELLM_MASTER_KEY", "GATE_KEY_BUDGET_USD", "END_USER_BUDGET_USD"]) {
     it(`refuses to start without ${name}`, () => {
       expect(() => parseConfig("bootstrap", { ...bootstrapEnv, [name]: undefined })).toThrow(name);

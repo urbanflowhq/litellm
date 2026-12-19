@@ -291,6 +291,7 @@ describe("the route allowlist", () => {
     ["GET", "/v1/responses/resp_1"],
     ["DELETE", "/v1/responses/resp_1"],
     ["POST", "/v1/files"],
+    ["POST", "/v1/images/edits"],
     ["POST", "/openai/deployments/m/chat/completions"],
     ["GET", "/v1/models/m"],
     ["POST", "/v1/chat/completions/"],
@@ -329,6 +330,40 @@ describe("the route allowlist", () => {
   it("drops the query string, so a client cannot pick the provider API version", async () => {
     await post(CHAT, { path: "/v1/chat/completions?api-version=2020-01-01&user=mallory" });
     expect(forwarded().url).toBe("/v1/chat/completions");
+  });
+});
+
+describe("image generation", () => {
+  const path = "/v1/images/generations";
+  const prompt = "A watercolor of a tree-lined street";
+
+  it.each(["gemini-nano-banana-2.1", "gpt-image-2"])(
+    "returns one image for %s and attributes the call",
+    async (model) => {
+      const image = { data: [{ b64_json: "aW1hZ2U=" }] };
+      upstreamReply = (_req, res) =>
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(image));
+
+      const response = await post({ model, prompt, n: 4 }, { path });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(image);
+      expect(forwarded().url).toBe(path);
+      expect(forwarded().headers["x-litellm-customer-id"]).toBe(SUB);
+      expect(forwardedBody()).toEqual({ model, prompt, n: 1 });
+    },
+  );
+
+  it.each([
+    ["missing model", { prompt }],
+    ["missing prompt", { model: "m" }],
+    ["empty prompt", { model: "m", prompt: "   " }],
+    ["a list of prompts", { model: "m", prompt: [prompt] }],
+    ["a list of models", { model: "m,m", prompt }],
+    ["a caller-supplied user", { model: "m", prompt, user: "user_other" }],
+    ["a client-specified image size", { model: "m", prompt, size: "2048x2048" }],
+  ])("refuses %s before calling LiteLLM", async (_reason, body) => {
+    expect((await post(body, { path })).status).toBe(400);
+    expect(seen).toEqual([]);
   });
 });
 

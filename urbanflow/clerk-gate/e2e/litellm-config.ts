@@ -1,7 +1,3 @@
-// Writes the deployed LiteLLM config into <dir> with the models a mock that calls no provider. The deployed models
-// are listed too, never called, so run.sh can check LiteLLM prices each one. The mocks are priced so that a few
-// requests exhaust the budgets below; `unpriced` is not. LiteLLM holds back the price of the most output a request
-// may ask for, at most the model's `max_output_tokens`, so the mocks' small maximum keeps each hold inside the budgets. Prints the image, the budgets and the models as env lines.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LITELLM_IMAGE } from "../../infra/image.ts";
@@ -43,10 +39,24 @@ const config = litellmConfig({
     },
   ],
 });
+const imageProviderByModel = new Map([
+  ["gemini-nano-banana-2.1", "http://image-provider:8080/v1beta"],
+  ["gpt-image-2", "http://image-provider:8080/v1"],
+]);
+const smokeConfig = {
+  ...config,
+  model_list: config.model_list.map((entry) => {
+    const apiBase = imageProviderByModel.get(entry.model_name);
+    return apiBase === undefined ? entry : { ...entry, litellm_params: { ...entry.litellm_params, api_base: apiBase } };
+  }),
+};
 const dir = process.argv[2];
 if (dir === undefined) throw new Error("usage: litellm-config.ts <dir>");
-writeFileSync(join(dir, "litellm-config.json"), JSON.stringify(config, null, 2));
-const deployed = [...FOUNDRY_MODELS.map((model) => model.name), ...KEYED_PROVIDERS.flatMap((p) => p.models)];
+writeFileSync(join(dir, "litellm-config.json"), JSON.stringify(smokeConfig, null, 2));
+const deployed = [
+  ...FOUNDRY_MODELS.map((model) => model.name),
+  ...KEYED_PROVIDERS.flatMap((p) => [...p.models, ...(p.imageModels ?? [])]),
+];
 process.stdout.write(
   `LITELLM_IMAGE=${LITELLM_IMAGE}\n` +
     `END_USER_BUDGET_ID=${BUDGET.id}\nEND_USER_BUDGET_USD=${BUDGET.maxBudgetUsd}\n` +

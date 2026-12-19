@@ -6,7 +6,7 @@
  * caps a choice count at 1. `functionTools` admits only tools the client runs itself, so no provider-side tool (web
  * search, code interpreter, remote MCP) bills outside LiteLLM's token prices.
  */
-type FieldRule = "pass" | "model" | "messages" | "outputTokens" | "single" | "functionTools";
+type FieldRule = "pass" | "model" | "messages" | "outputTokens" | "single" | "functionTools" | "text";
 
 /**
  * A POST route's body. Only `fields` may appear; any other key is refused with 400. `fixed` is written over the client's
@@ -15,6 +15,8 @@ type FieldRule = "pass" | "model" | "messages" | "outputTokens" | "single" | "fu
 export type BodySchema = {
   fields: Readonly<Record<string, FieldRule>>;
   fixed?: Readonly<Record<string, unknown>>;
+  required?: readonly string[];
+  userInHeaderOnly?: true;
 };
 
 export type Route = { method: "GET"; path: string } | { method: "POST"; path: string; body: BodySchema };
@@ -76,6 +78,13 @@ const EMBEDDINGS: BodySchema = {
   fields: { model: "model", input: "pass", dimensions: "pass", encoding_format: "pass" },
 };
 
+const IMAGES: BodySchema = {
+  fields: { model: "model", prompt: "text", n: "single" },
+  required: ["model", "prompt"],
+  userInHeaderOnly: true,
+  fixed: { n: 1 },
+};
+
 const ROUTES: readonly Route[] = [
   { method: "POST", path: "/v1/chat/completions", body: CHAT },
   { method: "POST", path: "/chat/completions", body: CHAT },
@@ -83,6 +92,7 @@ const ROUTES: readonly Route[] = [
   { method: "POST", path: "/responses", body: RESPONSES },
   { method: "POST", path: "/v1/embeddings", body: EMBEDDINGS },
   { method: "POST", path: "/embeddings", body: EMBEDDINGS },
+  { method: "POST", path: "/v1/images/generations", body: IMAGES },
   { method: "GET", path: "/v1/models" },
   { method: "GET", path: "/models" },
 ];
@@ -99,7 +109,6 @@ const isObject = (value: unknown) => typeof value === "object" && value !== null
 
 export type Shaped = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
 
-/** The body LiteLLM gets: the client's allowed fields, with `fixed` applied and the end user set to `sub`. */
 export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub: string): Shaped {
   const shaped: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(body)) {
@@ -108,6 +117,11 @@ export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub
       case undefined:
         return { ok: false, message: `The field ${JSON.stringify(name)} is not accepted on this route` };
       case "pass":
+        shaped[name] = value;
+        break;
+      case "text":
+        if (typeof value !== "string" || value.trim().length === 0)
+          return { ok: false, message: `${name} must be a non-empty string` };
         shaped[name] = value;
         break;
       case "model":
@@ -139,5 +153,8 @@ export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub
       }
     }
   }
-  return { ok: true, body: { ...shaped, ...schema.fixed, user: sub } };
+  for (const field of schema.required ?? []) {
+    if (!Object.hasOwn(shaped, field)) return { ok: false, message: `${field} is required` };
+  }
+  return { ok: true, body: { ...shaped, ...schema.fixed, ...(schema.userInHeaderOnly ? {} : { user: sub }) } };
 }

@@ -150,7 +150,15 @@ check "unlisted model" "$(echo "$reply" | json 'd.error.code')" 403
 echo "   LiteLLM prices every model the deployment serves:"
 info=$(admin /model/info)
 for model in ${DEPLOYED_MODELS//,/ }; do
-  check "$model priced" "$(echo "$info" | json "d.data.some((m) => m.model_name === '$model' && m.model_info.input_cost_per_token > 0 && m.model_info.output_cost_per_token > 0)")" true
+  check "$model priced" "$(echo "$info" | json "d.data.some((m) => m.model_name === '$model' && m.model_info.input_cost_per_token > 0 && (m.model_info.output_cost_per_token > 0 || m.model_info.output_cost_per_image_token > 0))")" true
+done
+
+echo; echo "== both image models produce an image through the authenticated gateway"
+for model in gemini-nano-banana-2.1 gpt-image-2; do
+  body="{\"model\":\"$model\",\"prompt\":\"Draw a blue square.\"}"
+  reply=$(post user_image /v1/images/generations "$body" -H 'x-litellm-customer-id: mallory')
+  check "$model returned a PNG" "$(echo "$reply" | json 'd.data?.length === 1 && Buffer.from(d.data[0].b64_json, "base64").subarray(0, 8).toString("hex") === "89504e470d0a1a0a"')" true
+  if [ "$(echo "$reply" | json 'Boolean(d.error)')" = true ]; then echo "$reply"; fi
 done
 
 echo; echo "== the end user is the token's sub, whatever the client claims"
@@ -158,11 +166,13 @@ post user_bob /v1/chat/completions "{\"model\":\"mock\",$MESSAGES}" \
   -H 'x-litellm-customer-id: mallory' -H 'x-litellm-end-user-id: mallory' >/dev/null
 echo "waiting for LiteLLM's spend log batch write"
 for _ in $(seq 30); do
-  [ -n "$(sql "select 1 from \"LiteLLM_SpendLogs\" where end_user = 'user_bob' limit 1")" ] && break
+  [ "$(sql "select count(distinct end_user || ':' || model_group) from \"LiteLLM_SpendLogs\" where end_user in ('user_bob', 'user_image') and spend > 0")" = 3 ] && break
   read -r -t 2 < <(tail -f /dev/null) || true
 done
 sql 'select call_type, model_group, end_user, spend from "LiteLLM_SpendLogs" order by "startTime"'
 check "spend rows for user_bob" "$(sql "select count(*) from \"LiteLLM_SpendLogs\" where end_user = 'user_bob'")" 1
+check "both image requests charged to their Clerk user" \
+  "$(sql "select count(distinct model_group) from \"LiteLLM_SpendLogs\" where end_user = 'user_image' and spend > 0")" 2
 check "spend rows for mallory" "$(sql "select count(*) from \"LiteLLM_SpendLogs\" where end_user = 'mallory'")" 0
 check "spend rows with no end user" "$(sql "select count(*) from \"LiteLLM_SpendLogs\" where coalesce(end_user, '') = ''")" 0
 check "spend rows not on the gate's key" \

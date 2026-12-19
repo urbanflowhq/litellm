@@ -16,11 +16,16 @@ const foundryEntry = (model: FoundryModel, account: string): ModelEntry => ({
   },
 });
 
-const keyedEntries = (provider: KeyedProvider): ModelEntry[] =>
-  provider.models.map((model) => ({
+const keyedEntries = (provider: KeyedProvider): ModelEntry[] => {
+  const entry = (model: string): ModelEntry => ({
     model_name: model,
     litellm_params: { model: `${provider.name}/${model}`, api_key: `os.environ/${provider.env}` },
-  }));
+  });
+  return [
+    ...provider.models.map(entry),
+    ...(provider.imageModels ?? []).map((model) => ({ ...entry(model), model_info: { mode: "image_generation" } })),
+  ];
+};
 
 export type LitellmConfigInput = {
   foundry?: { account: string; models: readonly FoundryModel[] };

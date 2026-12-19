@@ -44,6 +44,7 @@ export type KeyedProvider = {
   config: string;
   /** Spelled as LiteLLM's cost map spells them, for the same reason as FOUNDRY_MODELS. */
   models: readonly string[];
+  imageModels?: readonly string[];
 };
 
 // Claude is here and not in FOUNDRY_MODELS: on Foundry it is billed through the Marketplace, outside the credits.
@@ -64,6 +65,7 @@ export const KEYED_PROVIDERS: readonly KeyedProvider[] = [
     secret: "openai-api-key",
     config: "openaiApiKey",
     models: ["gpt-6-luna", "gpt-6.1-sol"],
+    imageModels: ["gpt-image-2"],
   },
   {
     name: "gemini",
@@ -71,5 +73,6 @@ export const KEYED_PROVIDERS: readonly KeyedProvider[] = [
     secret: "gemini-api-key",
     config: "geminiApiKey",
     models: ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"],
+    imageModels: ["gemini-nano-banana-2.1"],
   },
 ];

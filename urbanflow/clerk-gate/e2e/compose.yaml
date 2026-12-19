@@ -29,6 +29,12 @@ services:
     volumes:
       - ./.run/issuer/.well-known:/issuer/.well-known:ro
 
+  image-provider:
+    image: node:22-alpine
+    command: ["node", "/image-provider.mjs"]
+    volumes:
+      - ./image-provider.mjs:/image-provider.mjs:ro
+
   litellm:
     image: ${LITELLM_IMAGE:?run.sh sets it from urbanflow/infra/image.ts}
     command: ["--config", "/etc/litellm/config.yaml"]
@@ -37,6 +43,8 @@ services:
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?run.sh sets it}
       LITELLM_MIGRATION_DIR: /tmp/litellm-migrations
       DATABASE_URL: postgresql://litellm:${DB_PASSWORD}@db:5432/litellm
+      GEMINI_API_KEY: e2e-image-provider
+      OPENAI_API_KEY: e2e-image-provider
       NO_DOCS: "True"
       DISABLE_ADMIN_UI: "True"
     volumes:

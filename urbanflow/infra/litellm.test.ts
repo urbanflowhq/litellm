@@ -341,6 +341,25 @@ describe("LiteLLM's config file", () => {
     }
   });
 
+  it("registers both image models with their provider and grants the gate key access", async () => {
+    const keyedProviders = KEYED_PROVIDERS.filter(
+      (provider) => provider.name === "openai" || provider.name === "gemini",
+    ).map((provider) => ({ ...provider, key: "provider-key-value" }));
+    const { config: parsed, resolved } = await config({ keyedProviders });
+    const bootstrap = parseConfig("bootstrap", processEnv(resolved, "bootstrap"));
+    for (const [model, provider, env] of [
+      ["gpt-image-2", "openai", "OPENAI_API_KEY"],
+      ["gemini-nano-banana-2.1", "gemini", "GEMINI_API_KEY"],
+    ]) {
+      expect(parsed.model_list).toContainEqual({
+        model_name: model,
+        litellm_params: { model: `${provider}/${model}`, api_key: `os.environ/${env}` },
+        model_info: { mode: "image_generation" },
+      });
+      expect(bootstrap.gateKey.models).toContain(model);
+    }
+  });
+
   it("contains no secret value", async () => {
     const { resolved } = await config({
       keyedProviders: [{ ...(KEYED_PROVIDERS[0] as (typeof KEYED_PROVIDERS)[number]), key: "provider-key-value" }],

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as pulumi from "@pulumi/pulumi";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../clerk-gate/src/config.ts";
@@ -77,6 +78,7 @@ const cfg: LitellmConfig = {
   clerkIssuer: "https://clerk.urbanflow.example",
   resourceUrl: "https://litellm.urbanflow.example",
   endUserBudget: { id: "clerk-end-user", maxBudgetUsd: 5, duration: "30d", rpm: 30 },
+  mintedKeys: { defaultBudgetUsd: 50, maxBudgetUsd: 200, maxDays: 365 },
   gateKey: { maxBudgetUsd: 100, duration: "30d" },
   keyedProviders: [],
   minReplicas: 0,
@@ -208,6 +210,19 @@ describe("the three containers", () => {
       .filter((each) => Object.values(processEnv(resolved, each.name)).includes("sk-generated-master-key"))
       .map((each) => each.name);
     expect(holders.sort()).toEqual(["bootstrap", "litellm"]);
+    const hash = createHash("sha256").update("sk-generated-master-key").digest("hex");
+    expect(parseConfig("gate", processEnv(resolved, "gate")).masterKeyHash).toBe(hash);
+  });
+
+  it("give LiteLLM the minted-key limits and the hash of the one key they leave alone", async () => {
+    const resolved = await app();
+    expect(processEnv(resolved, "litellm")).toMatchObject({
+      GATE_KEY_SHA256: createHash("sha256").update("sk-generated-gate-key").digest("hex"),
+      MINTED_KEY_DEFAULT_BUDGET_USD: "50",
+      MINTED_KEY_MAX_BUDGET_USD: "200",
+      MINTED_KEY_MAX_DAYS: "365",
+    });
+    expect(secretValue(resolved, "litellm-key-policy")).toContain("async def enforce_limits");
   });
 
   it("give the bootstrap the gate's key, the end-user budget, and a ceiling over exactly the configured models", async () => {
@@ -297,7 +312,10 @@ describe("LiteLLM's config file", () => {
     const litellm = container(resolved, "litellm");
     const mount = litellm.volumeMounts?.[0];
     const volume = resolved.template.volumes.find((each) => each.name === mount?.volumeName);
-    expect(volume?.secrets).toEqual([{ secretRef: "litellm-config", path: "config.yaml" }]);
+    expect(volume?.secrets).toEqual([
+      { secretRef: "litellm-config", path: "config.yaml" },
+      { secretRef: "litellm-key-policy", path: "key_policy.py" },
+    ]);
     expect(litellm.args).toEqual(["--config", `${mount?.mountPath}/config.yaml`]);
   });
 

@@ -109,7 +109,8 @@ const isObject = (value: unknown) => typeof value === "object" && value !== null
 
 export type Shaped = { ok: true; body: Record<string, unknown> } | { ok: false; message: string };
 
-export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub: string): Shaped {
+/** `sub` is the end user the request names; a minted key's request names none. */
+export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub: string | undefined): Shaped {
   const shaped: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(body)) {
     const rule = Object.hasOwn(schema.fields, name) ? schema.fields[name] : undefined;
@@ -156,5 +157,6 @@ export function shapeBody(schema: BodySchema, body: Record<string, unknown>, sub
   for (const field of schema.required ?? []) {
     if (!Object.hasOwn(shaped, field)) return { ok: false, message: `${field} is required` };
   }
-  return { ok: true, body: { ...shaped, ...schema.fixed, ...(schema.userInHeaderOnly ? {} : { user: sub }) } };
+  const user = sub === undefined || schema.userInHeaderOnly ? {} : { user: sub };
+  return { ok: true, body: { ...shaped, ...schema.fixed, ...user } };
 }

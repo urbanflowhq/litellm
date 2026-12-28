@@ -15,6 +15,7 @@ const base: Record<string, unknown> = {
   customDomain: { host: "litellm.urbanflow.example", bound: false },
   endUserBudget: { maxBudgetUsd: 5, duration: "30d", rpm: 30 },
   gateKeyBudget: { maxBudgetUsd: 100, duration: "30d" },
+  mintedKeys: { defaultBudgetUsd: 50, maxBudgetUsd: 200, maxDays: 365 },
 };
 const reader = (values: Record<string, unknown>): StackReader => ({
   get: (key) => (values[key] === undefined ? undefined : String(values[key])),
@@ -31,6 +32,13 @@ describe("the stack config", () => {
     expect(cfg.resourceUrl).toBe("https://litellm.urbanflow.example");
     expect(cfg.gateKey).toEqual({ maxBudgetUsd: 100, duration: "30d" });
     expect(cfg.endUserBudget).toEqual({ id: "clerk-end-user", maxBudgetUsd: 5, duration: "30d", rpm: 30 });
+  });
+
+  it("refuses minted-key limits that are missing or whose default is above the maximum", () => {
+    expect(() => parse({ mintedKeys: undefined })).toThrow(/mintedKeys/);
+    expect(() => parse({ mintedKeys: { defaultBudgetUsd: 300, maxBudgetUsd: 200, maxDays: 365 } })).toThrow(
+      /mintedKeys/,
+    );
   });
 
   it("refuses to run without a gate image, which would remove the app", () => {

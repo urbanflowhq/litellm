@@ -5,11 +5,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createVerifier } from "./auth.ts";
 import { type GateConfig, parseConfig } from "./config.ts";
 import { cached, createGate, sampleRefusals } from "./gate.ts";
+import { sha256, withMintedKeys } from "./minted-keys.ts";
 
 const RESOURCE = "https://litellm.urbanflow.example";
 const CLIENT = "c6sXVEcUFjdsJ2am";
 const SUB = "user_2abcDEF";
-const GATE_KEY = "gate-key-for-tests";
+const GATE_KEY = "sk-gate-key-for-tests-0001";
+const MASTER_KEY = "sk-master-key-for-tests-01";
 const METADATA_URL = `${RESOURCE}/.well-known/oauth-protected-resource`;
 
 type Seen = { method: string; url: string; headers: IncomingHttpHeaders; body: string };
@@ -54,6 +56,8 @@ const env = (overrides: Record<string, string> = {}) => ({
   RESOURCE_URL: RESOURCE,
   LITELLM_URL: upstream,
   LITELLM_KEY: GATE_KEY,
+  MASTER_KEY_SHA256: sha256(MASTER_KEY),
+  MAX_IN_FLIGHT_PER_KEY: "3",
   MAX_IN_FLIGHT_PER_USER: "2",
   MAX_BODY_BYTES: "4096",
   ...overrides,
@@ -62,7 +66,12 @@ const env = (overrides: Record<string, string> = {}) => ({
 const startGate = (config: GateConfig) =>
   listen(
     createServer(
-      createGate({ config, verify: createVerifier(config), ready: async () => ready, log: (e) => logs.push(e) }),
+      createGate({
+        config,
+        verify: withMintedKeys(createVerifier(config), config),
+        ready: async () => ready,
+        log: (e) => logs.push(e),
+      }),
     ),
   );
 
@@ -202,6 +211,75 @@ describe("tokens refused with 401 that point at the resource metadata and never 
     expect(response.status).toBe(401);
     expect(response.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${METADATA_URL}"`);
     expect(seen).toEqual([]);
+  });
+});
+
+describe("a key minted in LiteLLM", () => {
+  const isLookup = (req: Seen) => req.method === "GET" && req.url === "/v1/models";
+  // Each test uses its own key: the gate remembers an accepted one.
+  let count = 0;
+  const newKey = () => `sk-minted-key-for-tests-${++count}`;
+
+  it("reaches LiteLLM as itself, naming no end user, and only its hash is logged", async () => {
+    const key = newKey();
+    expect((await post(CHAT, { token: key })).status).toBe(200);
+    const request = seen.find((each) => !isLookup(each)) as Seen;
+    expect(request.headers.authorization).toBe(`Bearer ${key}`);
+    expect(request.headers["x-litellm-customer-id"]).toBeUndefined();
+    expect(JSON.parse(request.body)).toEqual(CHAT);
+    expect(logs).toContainEqual(expect.objectContaining({ key: sha256(key).slice(0, 12), status: 200 }));
+    expect(JSON.stringify(logs)).not.toContain(key);
+  });
+
+  it("is looked up once while it is remembered", async () => {
+    const key = newKey();
+    await post(CHAT, { token: key });
+    await post(CHAT, { token: key });
+    expect(seen.filter(isLookup)).toHaveLength(1);
+    expect(seen).toHaveLength(3);
+  });
+
+  it("gets the same route list and body rules as a Clerk token", async () => {
+    const key = newKey();
+    expect((await post({}, { token: key, path: "/key/generate" })).status).toBe(404);
+    expect((await post({ ...CHAT, user: "mallory" }, { token: key })).status).toBe(400);
+    expect(seen.filter((each) => !isLookup(each))).toHaveLength(0);
+  });
+
+  it("is answered 401 when LiteLLM refuses it, and its body never reaches LiteLLM", async () => {
+    upstreamReply = (_req, res) => res.writeHead(401).end("{}");
+    const response = await post(CHAT, { token: newKey() });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${METADATA_URL}"`);
+    expect(seen.every(isLookup)).toBe(true);
+  });
+
+  it("is answered 503, not 401, when LiteLLM cannot say", async () => {
+    upstreamReply = (_req, res) => res.writeHead(500).end("{}");
+    expect((await post(CHAT, { token: newKey() })).status).toBe(503);
+  });
+
+  for (const [name, key] of [
+    ["master key", MASTER_KEY],
+    ["gate's own key", GATE_KEY],
+  ] as const)
+    it(`is refused without asking LiteLLM when it is the ${name}`, async () => {
+      expect((await post(CHAT, { token: key })).status).toBe(401);
+      expect(seen).toHaveLength(0);
+    });
+
+  it("may have MAX_IN_FLIGHT_PER_KEY requests in flight, and the next gets 429", async () => {
+    const key = newKey();
+    const held: ServerResponse[] = [];
+    upstreamReply = (req, res) => {
+      if (isLookup(req)) res.writeHead(200).end("{}");
+      else held.push(res);
+    };
+    const first = [post(CHAT, { token: key }), post(CHAT, { token: key }), post(CHAT, { token: key })];
+    await expect.poll(() => held.length).toBe(3);
+    expect((await post(CHAT, { token: key })).status).toBe(429);
+    for (const res of held) res.writeHead(200).end("{}");
+    expect((await Promise.all(first)).map((each) => each.status)).toEqual([200, 200, 200]);
   });
 });
 

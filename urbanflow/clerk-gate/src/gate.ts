@@ -1,5 +1,5 @@
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
-import type { Verify } from "./auth.ts";
+import type { Caller, Verify } from "./auth.ts";
 import type { GateConfig } from "./config.ts";
 import { type BodySchema, routeFor, shapeBody } from "./routes.ts";
 
@@ -19,6 +19,10 @@ const DRAIN_MS = 5 * 60_000;
 const LOGGED_ERROR_BYTES = 4096;
 
 type Log = (entry: Record<string, unknown>) => void;
+/** The caller as the gate's log and its in-flight count name it. */
+const label = (caller: Caller): Record<string, string> =>
+  caller.type === "user" ? { sub: caller.sub, client_id: caller.clientId } : { key: caller.id };
+
 type Reply = { status: number; message: string; headers?: Record<string, string> };
 
 function send(res: ServerResponse, reply: Reply, extra: Record<string, unknown> = {}): void {
@@ -111,12 +115,13 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
     req: IncomingMessage,
     res: ServerResponse,
     route: { method: string; path: string; body?: BodySchema },
-    sub: string,
+    caller: Caller,
   ): Promise<number> {
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${config.upstreamKey}`,
-      [END_USER_HEADER]: sub,
-    };
+    const sub = caller.type === "user" ? caller.sub : undefined;
+    const headers: Record<string, string> =
+      caller.type === "user"
+        ? { authorization: `Bearer ${config.upstreamKey}`, [END_USER_HEADER]: caller.sub }
+        : { authorization: `Bearer ${caller.key}` };
     for (const name of REQUEST_HEADERS) {
       const value = req.headers[name];
       if (typeof value === "string") headers[name] = value;
@@ -125,13 +130,13 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
     if (route.body !== undefined) {
       const parsed = await readJsonObject(req, config.maxBodyBytes);
       if (isReply(parsed)) {
-        refuse("body", { status: parsed.status, sub });
+        refuse("body", { status: parsed.status, ...label(caller) });
         send(res, parsed);
         return parsed.status;
       }
       const shaped = shapeBody(route.body, parsed, sub);
       if (!shaped.ok) {
-        refuse("body", { status: 400, detail: shaped.message, sub });
+        refuse("body", { status: 400, detail: shaped.message, ...label(caller) });
         send(res, { status: 400, message: shaped.message });
         return 400;
       }
@@ -222,7 +227,7 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
     return upstream.status;
   }
 
-  type Outcome = { status: number; caller?: { sub: string; clientId: string } };
+  type Outcome = { status: number; caller?: Caller };
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<Outcome> {
     const path = (req.url ?? "").split("?", 1)[0] ?? "";
     if (req.method === "GET" && path === HEALTH_PATH) {
@@ -252,21 +257,23 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
       send(res, unauthorized);
       return { status: 401 };
     }
-    const { sub, clientId } = verdict;
-    const held = inFlight.get(sub) ?? 0;
-    if (held >= config.maxInFlightPerUser) {
-      refuse("in-flight", { sub });
+    const { caller } = verdict;
+    const [holder, most] =
+      caller.type === "user" ? [caller.sub, config.maxInFlightPerUser] : [caller.id, config.maxInFlightPerKey];
+    const held = inFlight.get(holder) ?? 0;
+    if (held >= most) {
+      refuse("in-flight", label(caller));
       send(res, { status: 429, message: "Too many requests in flight", headers: { "retry-after": "1" } });
       return { status: 429 };
     }
     // Held until LiteLLM has answered in full, not until the client leaves.
-    inFlight.set(sub, held + 1);
+    inFlight.set(holder, held + 1);
     try {
-      return { status: await forward(req, res, route, sub), caller: { sub, clientId } };
+      return { status: await forward(req, res, route, caller), caller };
     } finally {
-      const left = (inFlight.get(sub) ?? 1) - 1;
-      if (left === 0) inFlight.delete(sub);
-      else inFlight.set(sub, left);
+      const left = (inFlight.get(holder) ?? 1) - 1;
+      if (left === 0) inFlight.delete(holder);
+      else inFlight.set(holder, left);
     }
   }
 
@@ -276,7 +283,7 @@ export function createGate({ config, verify, ready, log, now = Date.now }: GateD
       .then(({ status, caller }) => {
         if (caller === undefined) return;
         const path = req.url?.split("?", 1)[0];
-        log({ method: req.method, path, status, sub: caller.sub, client_id: caller.clientId, ms: now() - started });
+        log({ method: req.method, path, status, ...label(caller), ms: now() - started });
       })
       .catch((error: unknown) => {
         log({ error: error instanceof Error ? error.message : "unknown" });

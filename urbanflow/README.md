@@ -39,11 +39,29 @@ LiteLLM's own JWT auth needs an Enterprise licence, so `clerk-gate` checks Clerk
 - `exp`, `iss`, `aud`, `sub`, and `client_id` are present, and `exp` has not passed by more than 60 seconds.
 - `sub` is a Clerk user ID, `user_` followed by letters and digits.
 
-Any other token gets a 401 with `WWW-Authenticate: Bearer resource_metadata="https://litellm.urbanflow.co/.well-known/oauth-protected-resource"`. That URL serves the RFC 9728 metadata, which names the resource and the Clerk instance as its authorization server. When the gate cannot fetch Clerk's keys it answers 503 with `retry-after` instead, because the token may be fine.
+Any other token, unless it is a [minted key](#minted-keys), gets a 401 with `WWW-Authenticate: Bearer resource_metadata="https://litellm.urbanflow.co/.well-known/oauth-protected-resource"`. That URL serves the RFC 9728 metadata, which names the resource and the Clerk instance as its authorization server. When the gate cannot fetch Clerk's keys it answers 503 with `retry-after` instead, because the token may be fine.
 
 The gate accepts a token from any OAuth application on the Clerk instance and logs its `client_id` with each request. The operator chose on 2026-12-08 not to pin the application yet. Until a pin is added, any OAuth application on the instance that may request `resource=https://litellm.urbanflow.co` can spend the budgets below.
 
 Nonprod trusts Clerk's production instance, `clerk.urbanflow.co`, which the operator chose on 2026-12-08.
+
+## Minted keys
+
+The gate also accepts keys minted in LiteLLM, for scripts and tools that cannot sign in with Clerk. To mint one, open the [admin dashboard](#admin-dashboard), create a virtual key, and put your name in its alias, because everyone shares one dashboard login. Use it as the API key of any OpenAI SDK, with the base URL `https://litellm.urbanflow.co/v1`. The routes and body fields are the ones below.
+
+`litellm:mintedKeys` in the stack file sets the limits, and `infra/key_policy.py` applies them when a key is minted, edited or regenerated:
+
+| Limit | If left blank | Most allowed |
+| --- | --- | --- |
+| Budget per 30 days | 50 USD | 200 USD |
+| Expiry | 365 days | 365 days |
+| Tokens or requests per minute | none | none |
+
+A minted key spends its own budget, which does not count towards the gate key's shared cap, and its requests name no end user. It may have 32 requests in flight at once (`MAX_IN_FLIGHT_PER_KEY`). The limits do not change keys minted before them until someone edits those keys.
+
+The gate asks LiteLLM about a key before it reads the request's body, and remembers a yes for a minute. LiteLLM still checks the key on every request, so a deleted key stops at once. The gate refuses the master key, which it knows only by its SHA-256, and its own key.
+
+LiteLLM's `upperbound_key_generate_params` is not used, because it would also refuse the gate key's budget and give that key an expiry.
 
 ## What the gate forwards
 
@@ -61,7 +79,7 @@ Each POST route has a list of the body fields it accepts, and a body with any ot
 
 To generate an image, send `model` and a text `prompt` to `POST /v1/images/generations` with the same Clerk access token. Choose `gemini-nano-banana-2.1` for the existing Gemini provider or `gpt-image-2` for the existing OpenAI provider. The gate generates one image per request at the provider defaults. The image is returned as base64 in `data[0].b64_json`.
 
-The Clerk user ID is the only end user LiteLLM sees. The gate sets it in the `x-litellm-customer-id` header, which LiteLLM reads before anything else, and as `user` in the body where the provider accepts that field. Image generation uses the header because Gemini rejects a body `user`. It forwards no client header except `accept`, and it drops the query string. A user may have 4 requests in flight at once, and a body may be 2 MiB. A request stays in flight until LiteLLM has answered in full: when a client hangs up, the gate keeps reading the answer for up to 5 minutes, so LiteLLM bills all of it and a client cannot start more provider calls by hanging up. When LiteLLM answers with a server error, the client gets a fixed error with the `x-litellm-call-id`, and the gate logs LiteLLM's own message.
+For a Clerk token, the Clerk user ID is the only end user LiteLLM sees. The gate sets it in the `x-litellm-customer-id` header, which LiteLLM reads before anything else, and as `user` in the body where the provider accepts that field. Image generation uses the header because Gemini rejects a body `user`. It forwards no client header except `accept`, and it drops the query string. A Clerk user may have 4 requests in flight at once, and a body may be 2 MiB. A request stays in flight until LiteLLM has answered in full: when a client hangs up, the gate keeps reading the answer for up to 5 minutes, so LiteLLM bills all of it and a client cannot start more provider calls by hanging up. When LiteLLM answers with a server error, the client gets a fixed error with the `x-litellm-call-id`, and the gate logs LiteLLM's own message.
 
 ## Budgets
 

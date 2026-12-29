@@ -5,13 +5,15 @@ import { createVerifier } from "./auth.ts";
 import { reconcile } from "./bootstrap.ts";
 import { type AdminConfig, type BootstrapConfig, type GateConfig, isRole, parseConfig } from "./config.ts";
 import { cached, createGate, keyWorks } from "./gate.ts";
+import { withMintedKeys } from "./minted-keys.ts";
 
 const log = (entry: Record<string, unknown>) => console.log(JSON.stringify(entry));
 const RETRY_MS = 5000;
 
 function serveGate(config: GateConfig): void {
   const ready = cached(keyWorks(config), 5000);
-  const server = createServer(createGate({ config, verify: createVerifier(config), ready, log }));
+  const verify = withMintedKeys(createVerifier(config), config);
+  const server = createServer(createGate({ config, verify, ready, log }));
   server.headersTimeout = 10_000;
   server.requestTimeout = 60_000;
   // Container Apps closes idle connections after four minutes; outlive it so the gate never closes first.

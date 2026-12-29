@@ -1,7 +1,7 @@
 import type * as pulumi from "@pulumi/pulumi";
 import type { EndUserBudget, GateKeyLimits } from "../clerk-gate/src/config.ts";
 import { DIGEST } from "./image.ts";
-import type { AdminConfig, LitellmConfig } from "./litellm.ts";
+import type { AdminConfig, LitellmConfig, MintedKeyLimits } from "./litellm.ts";
 import { KEYED_PROVIDERS } from "./models.ts";
 
 /** The stack's config as Pulumi reads it: a value is a string, an object is parsed YAML. */
@@ -109,6 +109,11 @@ export function parseStack(
     );
   if (digest !== undefined && registryOnly) throw new Error("registryOnly is set together with a gate image digest");
 
+  const mintedKeys = requireObject<MintedKeyLimits>("mintedKeys");
+  const { defaultBudgetUsd, maxBudgetUsd, maxDays } = mintedKeys;
+  if (!(defaultBudgetUsd > 0 && defaultBudgetUsd <= maxBudgetUsd && Number.isInteger(maxDays) && maxDays > 0))
+    throw new Error("config mintedKeys needs 0 < defaultBudgetUsd <= maxBudgetUsd and a whole number of maxDays");
+
   const cfg: LitellmConfig = {
     env: stack,
     resourceGroupName: require("resourceGroupName"),
@@ -121,6 +126,7 @@ export function parseStack(
     resourceUrl,
     endUserBudget: { id: "clerk-end-user", ...requireObject<Omit<EndUserBudget, "id">>("endUserBudget") },
     gateKey: requireObject<Omit<GateKeyLimits, "models">>("gateKeyBudget"),
+    mintedKeys,
     customDomain,
     keyedProviders,
     // Scale to zero: an idle nonprod costs nothing, and the first request after idle waits for LiteLLM to start.

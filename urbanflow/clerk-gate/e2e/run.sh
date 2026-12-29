@@ -20,6 +20,11 @@ node token.ts keys "$RUN/issuer"
   node litellm-config.ts "$RUN"
 } > "$RUN/env"
 set -a && . "$RUN/env" && set +a
+sha256() { printf %s "$1" | sha256sum | cut -d' ' -f1; }
+{
+  echo "MASTER_KEY_SHA256=$(sha256 "$LITELLM_MASTER_KEY")"
+  echo "GATE_KEY_SHA256=$(sha256 "$GATE_KEY")"
+} >> "$RUN/env"
 
 compose() { docker compose --env-file "$RUN/env" "$@"; }
 [ -n "${KEEP:-}" ] || trap 'compose down --volumes --timeout 2 >/dev/null 2>&1' EXIT
@@ -265,6 +270,53 @@ done
 cut -c1-200 "$RUN/crowd"; echo
 check "a fresh user is refused once the key is spent" "$last" 422
 check "the refusal names the gate's key" "$(grep -c "Budget has been exceeded! Key=$HASH" "$RUN/crowd")" 1
+
+echo; echo "== a key minted in LiteLLM works through the gate, on its own budget"
+# LiteLLM answers a refused mint with an error body; mint prints the key, or the refusal's message.
+mint() { admin /key/generate "$1" | json 'd.key ?? d.error?.message ?? JSON.stringify(d)'; }
+with_key() { curl -s "$GATE/v1/chat/completions" -H "Authorization: Bearer $1" -H 'content-type: application/json' \
+  -d "{\"model\":\"mock\",$MESSAGES}" "${@:2}"; }
+code() { with_key "$1" -o /dev/null -w '%{http_code}'; }
+info() { admin "/key/info?key=$(sha256 "$1")"; }
+days='Math.round((new Date(d.info.expires) - Date.now()) / 864e5)'
+KEY=$(mint '{"key_alias":"blank"}')
+check "completion, though the gate's key is spent" "$(code "$KEY")" 200
+check "models" "$(status "$GATE/v1/models" -H "Authorization: Bearer $KEY")" 200
+check "blank budget, period, days, tpm, rpm" \
+  "$(info "$KEY" | json "[d.info.max_budget, d.info.budget_duration, $days, d.info.tpm_limit, d.info.rpm_limit].join()")" \
+  "0.3,30d,365,,"
+check "management route" "$(status -X POST "$GATE/key/generate" -H "Authorization: Bearer $KEY" -d '{}')" 404
+OWN=$(mint '{"key_alias":"own","max_budget":0.1,"duration":"7d","rpm_limit":50}')
+check "chosen budget, days, rpm" "$(info "$OWN" | json "[d.info.max_budget, $days, d.info.rpm_limit].join()")" "0.1,7,50"
+last=200
+for _ in $(seq 12); do
+  last=$(code "$OWN")
+  [ "$last" = 200 ] || break
+  read -r -t 2 < <(tail -f /dev/null) || true
+done
+check "stops at its own budget" "$last" 422
+check "the other key is still served" "$(code "$KEY")" 200
+
+echo; echo "== limits a key may not have, when minted or edited"
+check "budget over the maximum" "$(mint '{"max_budget":0.6}' | grep -c 'max budget of at most 0.5')" 1
+check "expiry over a year" "$(mint '{"duration":"400d"}' | grep -c 'at most 365 days')" 1
+check "a budget that resets daily" "$(mint '{"budget_duration":"1d"}' | grep -c 'reset monthly')" 1
+edit() { admin /key/update "{\"key\":\"$KEY\",$1}" | json 'd.error?.message ?? "updated"'; }
+check "edit: budget over the maximum" "$(edit '"max_budget":0.6' | grep -c 'max budget of at most 0.5')" 1
+check "edit: no budget" "$(edit '"max_budget":null' | grep -c 'max budget of at most 0.5')" 1
+check "edit: never expires" "$(edit '"duration":"-1"' | grep -c 'at most 365 days')" 1
+check "edit: within the limits" "$(edit '"max_budget":0.4')" updated
+check "the gate's key has no expiry" "$(admin "/key/info?key=$HASH" | json 'd.info.expires')" null
+
+echo; echo "== keys the gate refuses with 401"
+check "made up" "$(code "sk-$(openssl rand -hex 24)")" 401
+check "the master key" "$(code "$LITELLM_MASTER_KEY")" 401
+check "the gate's key" "$(code "$GATE_KEY")" 401
+SHORT=$(mint '{"duration":"3s"}')
+read -r -t 4 < <(tail -f /dev/null) || true
+check "expired" "$(code "$SHORT")" 401
+admin /key/delete "{\"keys\":[\"$KEY\"]}" >/dev/null
+check "deleted, though the gate remembers it" "$(code "$KEY")" 401
 
 echo; echo "== the gate holds no master key"
 compose exec -T gate env | sed -E 's/(KEY=sk-).*/\1<redacted>/' | sort

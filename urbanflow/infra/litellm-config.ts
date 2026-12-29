@@ -59,6 +59,9 @@ export function litellmConfig(input: LitellmConfigInput) {
       disable_master_key_return: true,
       // Refuse a request when spend cannot be read back, rather than admit it against an unknown balance.
       fail_closed_budget_enforcement: true,
+      // key_policy.py, beside this file: the default and highest limits of a key minted in the admin dashboard.
+      custom_key_generate: "key_policy.fill_defaults",
+      custom_key_policy: "key_policy.enforce_limits",
     },
   };
 }

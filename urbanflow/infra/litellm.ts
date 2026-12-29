@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as azure from "@pulumi/azure-native";
 import * as pulumi from "@pulumi/pulumi";
@@ -50,6 +51,8 @@ export type LitellmConfig = {
   endUserBudget: EndUserBudget;
   /** The ceiling on the gate's key. Its models are the configured ones. */
   gateKey: Omit<GateKeyLimits, "models">;
+  /** What a key minted in the admin dashboard may spend per 30 days, and how long it lives. */
+  mintedKeys: MintedKeyLimits;
   // The custom domain, once DNS has its CNAME and asuid TXT records; bound once its managed certificate exists.
   customDomain?: { host: string; bound: boolean } | undefined;
   /** Providers whose key is set, each with the key. */
@@ -60,6 +63,8 @@ export type LitellmConfig = {
   /** LiteLLM's admin UI, served by a second app behind Easy Auth. From the hub's vending outputs and the directory. */
   admin?: AdminConfig | undefined;
 };
+
+export type MintedKeyLimits = { defaultBudgetUsd: number; maxBudgetUsd: number; maxDays: number };
 
 export type AdminConfig = {
   tenantId: string;
@@ -88,6 +93,9 @@ export const names = (env: string) => {
 };
 
 const TRACE_EXPORT = readFileSync(new URL("./trace_export.py", import.meta.url), "utf8");
+const KEY_POLICY = readFileSync(new URL("./key_policy.py", import.meta.url), "utf8");
+
+const sha256 = (value: pulumi.Output<string>) => value.apply((text) => createHash("sha256").update(text).digest("hex"));
 
 // Letters and digits only: one of these is embedded in a connection URL, and the others are sent as bearer tokens.
 const secret = (name: string, opts?: pulumi.CustomResourceOptions) =>
@@ -330,6 +338,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
                 { name: "litellm-trace-export", value: TRACE_EXPORT },
                 { name: "otlp-headers", value: pulumi.secret(tracing.headers) },
               ]),
+          { name: "litellm-key-policy", value: KEY_POLICY },
           ...cfg.keyedProviders.map((provider) => ({ name: provider.secret, value: pulumi.secret(provider.key) })),
           ...(uiPassword === undefined ? [] : [{ name: "ui-password", value: uiPassword }]),
         ],
@@ -342,6 +351,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
             secrets: [
               { secretRef: "litellm-config", path: "config.yaml" },
               ...(tracing === undefined ? [] : [{ secretRef: "litellm-trace-export", path: "trace_export.py" }]),
+              { secretRef: "litellm-key-policy", path: "key_policy.py" },
             ],
           },
         ],
@@ -356,6 +366,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
               { name: "RESOURCE_URL", value: cfg.resourceUrl },
               { name: "LITELLM_URL", value: litellmUrl },
               { name: "LITELLM_KEY", secretRef: "gate-key" },
+              { name: "MASTER_KEY_SHA256", value: sha256(masterKey) },
             ],
             // The gate reports ready once LiteLLM answers the gate's key, which the bootstrap container creates.
             probes: [
@@ -408,6 +419,11 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
                     ...Object.entries(tracingEnv(tracing.endpoint, cfg.env)).map(([name, value]) => ({ name, value })),
                     { name: "OTEL_EXPORTER_OTLP_HEADERS", secretRef: "otlp-headers" },
                   ]),
+              // Read by key_policy.py.
+              { name: "GATE_KEY_SHA256", value: sha256(gateKey) },
+              { name: "MINTED_KEY_DEFAULT_BUDGET_USD", value: String(cfg.mintedKeys.defaultBudgetUsd) },
+              { name: "MINTED_KEY_MAX_BUDGET_USD", value: String(cfg.mintedKeys.maxBudgetUsd) },
+              { name: "MINTED_KEY_MAX_DAYS", value: String(cfg.mintedKeys.maxDays) },
               // The UI is reached only through the admin app; the gate forwards none of its routes.
               ...(admin === undefined || uiPassword === undefined || adminUrl === undefined
                 ? [{ name: "DISABLE_ADMIN_UI", value: "True" }]

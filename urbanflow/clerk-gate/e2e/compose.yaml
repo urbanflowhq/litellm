@@ -35,10 +35,19 @@ services:
     volumes:
       - ./image-provider.mjs:/image-provider.mjs:ro
 
+  traces:
+    image: node:22-alpine
+    command: ["node", "/traces.mjs"]
+    volumes:
+      - ./traces.mjs:/traces.mjs:ro
+
   litellm:
     image: ${LITELLM_IMAGE:?run.sh sets it from urbanflow/infra/image.ts}
     command: ["--config", "/etc/litellm/config.yaml"]
+    env_file: ./.run/tracing.env
     environment:
+      OTEL_EXPORTER_OTLP_HEADERS: Authorization=Basic%20ZTJl
+      OTEL_BSP_SCHEDULE_DELAY: "500"
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?run.sh sets it}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?run.sh sets it}
       LITELLM_MIGRATION_DIR: /tmp/litellm-migrations
@@ -49,6 +58,7 @@ services:
       DISABLE_ADMIN_UI: "True"
     volumes:
       - ./.run/litellm-config.json:/etc/litellm/config.yaml:ro
+      - ../../infra/trace_export.py:/etc/litellm/trace_export.py:ro
     read_only: true
     tmpfs:
       - /tmp

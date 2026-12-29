@@ -301,6 +301,31 @@ describe("LiteLLM's config file", () => {
     expect(litellm.args).toEqual(["--config", `${mount?.mountPath}/config.yaml`]);
   });
 
+  it("sends traces only through the redacting exporter, mounted beside the config", async () => {
+    const headers = "Authorization=Basic%20abc";
+    const { resolved, config: parsed } = await config({ tracing: { endpoint: "https://otlp.example", headers } });
+    expect(parsed.litellm_settings.callbacks).toEqual(["trace_export.loaded", "otel"]);
+    const volume = resolved.template.volumes.find((each) => each.name === "config");
+    expect(volume?.secrets).toContainEqual({ secretRef: "litellm-trace-export", path: "trace_export.py" });
+    const env = processEnv(resolved, "litellm");
+    expect(env).toMatchObject({
+      OTEL_EXPORTER_OTLP_ENDPOINT: "https://otlp.example",
+      OTEL_ENVIRONMENT_NAME: "nonprod",
+    });
+    expect(env.OTEL_EXPORTER_OTLP_HEADERS).toBe(headers);
+    expect(secretValue(resolved, "litellm-trace-export")).toContain(`KIND = "${env.OTEL_EXPORTER}"`);
+    expect(container(resolved, "litellm").env).toContainEqual({
+      name: "OTEL_EXPORTER_OTLP_HEADERS",
+      secretRef: "otlp-headers",
+    });
+  });
+
+  it("sends no traces when none are configured", async () => {
+    const { resolved, config: parsed } = await config();
+    expect(parsed.litellm_settings.callbacks).toBeUndefined();
+    expect(Object.keys(processEnv(resolved, "litellm")).filter((name) => name.includes("OTEL"))).toEqual([]);
+  });
+
   it("routes each Foundry model to the deployment of the same name, with no key", async () => {
     const { config: parsed, all } = await config();
     const deployments = await Promise.all(

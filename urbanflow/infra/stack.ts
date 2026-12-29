@@ -83,6 +83,20 @@ export function parseStack(
     return { ...provider, key };
   });
 
+  // As with a provider's key: a header that goes missing fails the deploy instead of silently ending the traces.
+  const tracingRaw = read.getObject<{ endpoint?: string }>("tracing");
+  const endpoint = tracingRaw?.endpoint ?? "";
+  if (tracingRaw !== undefined && (!endpoint.startsWith("https://") || !URL.canParse(endpoint)))
+    throw new Error(`config tracing.endpoint must be an https URL, not ${endpoint}`);
+  const headers = env.SIGNOZ_OTLP_HEADERS || undefined;
+  if (tracingRaw !== undefined && headers === undefined)
+    throw new Error(
+      `litellm:tracing is set, but its credential is missing. Add the secret SIGNOZ_OTLP_HEADERS to the ${stack} ` +
+        `environment of this GitHub repository, then run the deploy again. To stop sending traces instead, remove ` +
+        `litellm:tracing from Pulumi.${stack}.yaml.`,
+    );
+  const tracing = tracingRaw === undefined || headers === undefined ? undefined : { endpoint, headers };
+
   // The gate image the deploy workflow has just built from this commit and pushed. Only the run that creates the
   // registry goes without one, and says so with registryOnly: a missing digest must never remove a running app.
   const digest = env.IMAGE_DIGEST || read.get("imageDigest");
@@ -112,6 +126,7 @@ export function parseStack(
     // Scale to zero: an idle nonprod costs nothing, and the first request after idle waits for LiteLLM to start.
     minReplicas: Number(read.get("minReplicas") ?? "0"),
     admin,
+    tracing,
   };
   return { cfg, digest };
 }

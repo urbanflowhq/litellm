@@ -47,8 +47,13 @@ services:
       OPENAI_API_KEY: e2e-image-provider
       NO_DOCS: "True"
       DISABLE_ADMIN_UI: "True"
+      GATE_KEY_SHA256: ${GATE_KEY_SHA256:?run.sh sets it}
+      MINTED_KEY_DEFAULT_BUDGET_USD: "0.3"
+      MINTED_KEY_MAX_BUDGET_USD: "0.5"
+      MINTED_KEY_MAX_DAYS: "365"
     volumes:
       - ./.run/litellm-config.json:/etc/litellm/config.yaml:ro
+      - ../../infra/key_policy.py:/etc/litellm/key_policy.py:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -68,6 +73,7 @@ services:
       RESOURCE_URL: ${RESOURCE_URL:?run.sh sets it}
       LITELLM_URL: http://litellm:4000
       LITELLM_KEY: ${GATE_KEY:?run.sh sets it}
+      MASTER_KEY_SHA256: ${MASTER_KEY_SHA256:?run.sh sets it}
     read_only: true
     ports:
       - "127.0.0.1:${GATE_PORT:-18080}:8080"

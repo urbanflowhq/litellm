@@ -8,12 +8,18 @@ const CLOCK_LEEWAY_SECONDS = 60;
 const CLERK_USER = /^user_[A-Za-z0-9]+$/;
 const BEARER = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/;
 
+/** Who a request is billed to: a Clerk user, on the gate's key, or a key minted in LiteLLM, on its own budget. */
+export type Caller =
+  | { type: "user"; sub: string; clientId: string }
+  /** `id` starts the key's SHA-256, the name LiteLLM stores it under. It is safe to log. */
+  | { type: "key"; key: string; id: string };
+
 /**
  * `invalid` is the token's fault and answers 401. `unavailable` means the key set could not be read, which says
  * nothing about the token, so it answers 503. `reason` is for the gate's own log only.
  */
 export type Verdict =
-  | { kind: "accepted"; sub: string; clientId: string }
+  | { kind: "accepted"; caller: Caller }
   | { kind: "invalid"; reason: string }
   | { kind: "unavailable"; reason: string };
 export type Verify = (authorization: string | undefined) => Promise<Verdict>;
@@ -55,7 +61,7 @@ export function createVerifier(
       // Any OAuth application of the instance is accepted for now; the gate logs which one asked.
       if (typeof clientId !== "string" || clientId === "") return invalid("no client_id");
       if (typeof sub !== "string" || !CLERK_USER.test(sub)) return invalid("sub is not a Clerk user");
-      return { kind: "accepted", sub, clientId };
+      return { kind: "accepted", caller: { type: "user", sub, clientId } };
     } catch (error) {
       if (error instanceof KeysUnavailable) return { kind: "unavailable", reason: error.message };
       return invalid(error instanceof errors.JOSEError ? error.code : "malformed token");

@@ -12,9 +12,12 @@ export type GateConfig = {
   /** LiteLLM's origin on the replica's loopback interface. */
   upstream: string;
   upstreamKey: string;
+  /** SHA-256 of LiteLLM's master key, so the gate can refuse that key without holding it. */
+  masterKeyHash: string;
   port: number;
   maxBodyBytes: number;
   maxInFlightPerUser: number;
+  maxInFlightPerKey: number;
 };
 
 export type BootstrapConfig = {
@@ -47,6 +50,7 @@ const DEFAULTS: Env = {
   PORT: "8080",
   MAX_BODY_BYTES: String(2 * 1024 * 1024),
   MAX_IN_FLIGHT_PER_USER: "4",
+  MAX_IN_FLIGHT_PER_KEY: "32",
   RECONCILE_INTERVAL_SECONDS: "300",
   ADMIN_MAX_BODY_BYTES: String(10 * 1024 * 1024),
   ADMIN_UPSTREAM_TIMEOUT_SECONDS: "120",
@@ -89,6 +93,8 @@ function reader(env: Env) {
   };
 }
 
+const SHA256 = /^[0-9a-f]{64}$/;
+
 function parseGate(env: Env): GateConfig {
   const read = reader(env);
   // The gate faces the internet. The master key belongs to the bootstrap container alone.
@@ -104,14 +110,18 @@ function parseGate(env: Env): GateConfig {
     throw new Error(`RESOURCE_URL holds ${JSON.stringify(resourceUrl)}, not an https URL with no trailing slash`);
   const port = read.integer("PORT");
   if (port > 65535) throw new Error(`PORT holds ${port}, not a port`);
+  const masterKeyHash = read.text("MASTER_KEY_SHA256");
+  if (!SHA256.test(masterKeyHash)) throw new Error("MASTER_KEY_SHA256 must be 64 lowercase hex digits");
   return {
     issuer,
     resourceUrl,
     upstream: read.origin("LITELLM_URL"),
     upstreamKey: read.text("LITELLM_KEY"),
+    masterKeyHash,
     port,
     maxBodyBytes: read.integer("MAX_BODY_BYTES"),
     maxInFlightPerUser: read.integer("MAX_IN_FLIGHT_PER_USER"),
+    maxInFlightPerKey: read.integer("MAX_IN_FLIGHT_PER_KEY"),
   };
 }
 

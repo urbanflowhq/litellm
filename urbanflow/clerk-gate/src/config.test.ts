@@ -6,6 +6,7 @@ const gateEnv = {
   RESOURCE_URL: "https://litellm.urbanflow.example",
   LITELLM_URL: "http://localhost:4000",
   LITELLM_KEY: "gate-key",
+  MASTER_KEY_SHA256: "ab".repeat(32),
 };
 const bootstrapEnv = {
   LITELLM_URL: "http://localhost:4000",
@@ -30,6 +31,8 @@ describe("the gate's config", () => {
       port: 8080,
       maxBodyBytes: 2 * 1024 * 1024,
       maxInFlightPerUser: 4,
+      maxInFlightPerKey: 32,
+      masterKeyHash: "ab".repeat(32),
     });
   });
 

@@ -6,7 +6,7 @@ import * as random from "@pulumi/random";
 import type { EndUserBudget, GateKeyLimits } from "../clerk-gate/src/config.ts";
 import { type AuthSpec, adminGate, authSpec, FIC_SECRET } from "./admin-auth.ts";
 import { LITELLM_IMAGE } from "./image.ts";
-import { litellmConfig, modelNames } from "./litellm-config.ts";
+import { litellmConfig, modelNames, tracingEnv } from "./litellm-config.ts";
 import { FOUNDRY_MODELS, type KeyedProvider } from "./models.ts";
 
 const APP = "litellm";
@@ -58,6 +58,8 @@ export type LitellmConfig = {
   /** Providers whose key is set, each with the key. */
   keyedProviders: readonly (KeyedProvider & { key: pulumi.Input<string> })[];
   minReplicas: number;
+  /** Where LiteLLM sends its traces, and the header that authorizes it. No traces without it. */
+  tracing?: { endpoint: string; headers: pulumi.Input<string> } | undefined;
   /** LiteLLM's admin UI, served by a second app behind Easy Auth. From the hub's vending outputs and the directory. */
   admin?: AdminConfig | undefined;
 };
@@ -90,6 +92,7 @@ export const names = (env: string) => {
   };
 };
 
+const TRACE_EXPORT = readFileSync(new URL("./trace_export.py", import.meta.url), "utf8");
 const KEY_POLICY = readFileSync(new URL("./key_policy.py", import.meta.url), "utf8");
 
 const sha256 = (value: pulumi.Output<string>) => value.apply((text) => createHash("sha256").update(text).digest("hex"));
@@ -281,13 +284,14 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
     foundry: { account: n.foundry, models: FOUNDRY_MODELS },
     keyedProviders: cfg.keyedProviders,
     budget: cfg.endUserBudget,
+    tracing: cfg.tracing !== undefined,
   });
   const litellmUrl = `http://localhost:${LITELLM_PORT}`;
 
   const domain = cfg.customDomain;
   const certificate = domain === undefined ? undefined : managedCertificate("domain", common, environment, domain.host);
   const boundCert = domain?.bound && certificate ? certificate(undefined) : undefined;
-  const admin = cfg.admin;
+  const { admin, tracing } = cfg;
   const uiPassword = admin === undefined ? undefined : secret("ui-password");
   const adminUrl =
     admin === undefined
@@ -328,6 +332,12 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
           { name: "database-url", value: databaseUrl },
           // Not a secret: Container Apps mounts files from secrets only.
           { name: "litellm-config", value: JSON.stringify(config, null, 2) },
+          ...(tracing === undefined
+            ? []
+            : [
+                { name: "litellm-trace-export", value: TRACE_EXPORT },
+                { name: "otlp-headers", value: pulumi.secret(tracing.headers) },
+              ]),
           { name: "litellm-key-policy", value: KEY_POLICY },
           ...cfg.keyedProviders.map((provider) => ({ name: provider.secret, value: pulumi.secret(provider.key) })),
           ...(uiPassword === undefined ? [] : [{ name: "ui-password", value: uiPassword }]),
@@ -340,6 +350,7 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
             storageType: "Secret",
             secrets: [
               { secretRef: "litellm-config", path: "config.yaml" },
+              ...(tracing === undefined ? [] : [{ secretRef: "litellm-trace-export", path: "trace_export.py" }]),
               { secretRef: "litellm-key-policy", path: "key_policy.py" },
             ],
           },
@@ -402,6 +413,12 @@ export function createLitellm(cfg: LitellmConfig, gateDigest: string | undefined
               // Selects the hub's app identity for Foundry calls: the replica carries the pull identity too.
               { name: "AZURE_CLIENT_ID", value: cfg.appIdentityClientId },
               { name: "NO_DOCS", value: "True" },
+              ...(tracing === undefined
+                ? []
+                : [
+                    ...Object.entries(tracingEnv(tracing.endpoint, cfg.env)).map(([name, value]) => ({ name, value })),
+                    { name: "OTEL_EXPORTER_OTLP_HEADERS", secretRef: "otlp-headers" },
+                  ]),
               // Read by key_policy.py.
               { name: "GATE_KEY_SHA256", value: sha256(gateKey) },
               { name: "MINTED_KEY_DEFAULT_BUDGET_USD", value: String(cfg.mintedKeys.defaultBudgetUsd) },

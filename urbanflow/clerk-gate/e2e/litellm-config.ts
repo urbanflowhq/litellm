@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LITELLM_IMAGE } from "../../infra/image.ts";
-import { litellmConfig, modelNames } from "../../infra/litellm-config.ts";
+import { litellmConfig, modelNames, tracingEnv } from "../../infra/litellm-config.ts";
 import { FOUNDRY_MODELS, KEYED_PROVIDERS } from "../../infra/models.ts";
 
 const BUDGET = { id: "clerk-end-user", maxBudgetUsd: 0.2, duration: "30d", rpm: 100 };
@@ -12,6 +12,7 @@ const config = litellmConfig({
   foundry: { account: "e2e-never-called", models: FOUNDRY_MODELS },
   keyedProviders: KEYED_PROVIDERS,
   budget: BUDGET,
+  tracing: true,
   extraModels: [
     {
       model_name: "mock",
@@ -57,6 +58,8 @@ const deployed = [
   ...FOUNDRY_MODELS.map((model) => model.name),
   ...KEYED_PROVIDERS.flatMap((p) => [...p.models, ...(p.imageModels ?? [])]),
 ];
+const tracing = Object.entries(tracingEnv("http://traces:4318", "e2e"));
+writeFileSync(join(dir, "tracing.env"), tracing.map(([name, value]) => `${name}=${value}\n`).join(""));
 process.stdout.write(
   `LITELLM_IMAGE=${LITELLM_IMAGE}\n` +
     `END_USER_BUDGET_ID=${BUDGET.id}\nEND_USER_BUDGET_USD=${BUDGET.maxBudgetUsd}\n` +

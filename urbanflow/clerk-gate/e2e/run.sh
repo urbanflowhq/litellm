@@ -185,6 +185,27 @@ check "spend rows not on the gate's key" \
 check "served requests that spent nothing" \
   "$(sql "select count(*) from \"LiteLLM_SpendLogs\" where status = 'success' and spend <= 0")" 0
 
+echo; echo "== traces reach the collector without prompts, answers, users, keys or error text"
+post user_trace /v1/chat/completions '{"model":"mock","messages":[{"role":"user","content":"planted-prompt"}]}' >/dev/null
+post user_trace /v1/chat/completions '{"model":"mock","stream":true,"messages":[{"role":"user","content":"planted-prompt"}]}' >/dev/null
+# The stand-in provider quotes the prompt in its error.
+post user_trace /v1/images/generations '{"model":"gpt-image-2","prompt":"planted-prompt"}' >/dev/null
+traces() { compose exec -T traces wget -qO- http://127.0.0.1:4318/ > "$RUN/traces"; }
+for _ in $(seq 20); do
+  traces
+  grep -aq BadRequestError "$RUN/traces" && break
+  read -r -t 1 < <(tail -f /dev/null) || true
+done
+traced() { if grep -aqF -- "$1" "$RUN/traces"; then echo yes; else echo no; fi; }
+for text in "POST /v1/chat/completions" "chat mock" gen_ai.usage.input_tokens litellm.cost.total litellm.call_id \
+  http.status_code gpt-image-2 BadRequestError; do
+  check "traces hold $text" "$(traced "$text")" yes
+done
+for text in planted-prompt "answered from its mock" "Unexpected image provider" user_trace user_alice "$HASH" \
+  "$GATE_KEY" e2e-image-provider url.full http.url http.target client.address user_agent Traceback; do
+  check "traces hold ${text//$GATE_KEY/the gate key}" "$(traced "$text")" no
+done
+
 echo; echo "== one user's budget (\$$END_USER_BUDGET_USD) runs out without touching another's"
 last=200
 for _ in $(seq 12); do

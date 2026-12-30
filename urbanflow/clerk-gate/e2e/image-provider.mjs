@@ -45,7 +45,7 @@ createServer(async (req, res) => {
     );
   } else {
     res.writeHead(400, { "content-type": "application/json" }).end(
-      JSON.stringify({ error: { message: "Unexpected image provider request at " + pathname } }),
+      JSON.stringify({ error: { message: `Unexpected image provider request at ${pathname}: ${JSON.stringify(requestBody)}` } }),
     );
   }
 }).listen(8080);

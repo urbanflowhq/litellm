@@ -59,6 +59,15 @@ describe("the stack config", () => {
     expect(parse().cfg.keyedProviders).toEqual([]);
   });
 
+  it("fails when tracing is configured without its credential or with a plain http endpoint", () => {
+    const tracing = { endpoint: "https://otlp.example" };
+    expect(() => parse({ tracing })).toThrow(/SIGNOZ_OTLP_HEADERS/);
+    const env = { IMAGE_DIGEST: DIGEST, SIGNOZ_OTLP_HEADERS: "h" };
+    expect(parse({ tracing }, env).cfg.tracing).toEqual({ ...tracing, headers: "h" });
+    expect(() => parse({ tracing: { endpoint: "http://otlp.example" } }, env)).toThrow(/https/);
+    expect(parse({}, env).cfg.tracing).toBeUndefined();
+  });
+
   it("refuses a provider models.ts does not define", () => {
     expect(() => parse({ keyedProviders: ["mistral"] })).toThrow(/does not define/);
   });

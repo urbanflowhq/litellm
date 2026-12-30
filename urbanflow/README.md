@@ -87,6 +87,12 @@ Each Clerk user gets the limits in `litellm:endUserBudget`. The nonprod stack se
 
 LiteLLM has no config setting for the budget row or for a restricted key, so the `bootstrap` container creates both through LiteLLM's admin API, then checks them every 5 minutes. It puts back the budget's `max_budget`, `budget_duration`, and `rpm_limit`, and the key's `allowed_routes`, `models`, `max_budget`, and `budget_duration`, and leaves every other field as it finds it. The gate's key may call inference routes and the configured models only. If the budget row is deleted, users have no budget of their own until the next check recreates it, though the key's ceiling still holds. The bootstrap never deletes a key and never unblocks one, so blocking the gate's key with `/key/block` stops all traffic until it is unblocked. After the gate key's secret is rotated, the old key stays in LiteLLM with its own spend, and an operator may delete it once no revision uses it.
 
+## Traces
+
+LiteLLM sends a trace of each request to SigNoz at `https://observe.urbanflow.co`, as the service `litellm`. A trace shows the route, the model, the tokens, the cost, the time each step took, and the type of any error. `litellm:tracing` in the stack file holds the endpoint. The credential is the secret `SIGNOZ_OTLP_HEADERS` in the `nonprod` GitHub environment, in the form `Authorization=Basic%20<token>`, and `tools/add-app.sh litellm` in `urbanflowhq/observability` creates it. While `litellm:tracing` is set, a deploy without that secret fails. To stop sending traces, remove `litellm:tracing`.
+
+Everyone who can sign in to SigNoz can read these traces, so `infra/trace_export.py` sends only the fields it lists. Prompts, answers, Clerk user IDs, keys, client addresses, and error messages stay in the gateway. To look up a failed request, search the gate's log in Azure for the trace's `litellm.call_id`. When SigNoz is down, LiteLLM drops the traces and keeps serving requests.
+
 ## Admin dashboard
 
 LiteLLM's admin UI is at `https://litellm-admin.urbanflow.co/ui/`, for members of `uf-developers`. A request passes three checks before it reaches LiteLLM's data:
